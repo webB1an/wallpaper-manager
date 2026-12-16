@@ -1,0 +1,90 @@
+.dashboard .ant-statistic-content,
+.dashboard .status-pills strong {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.dashboard .stat-grid .ant-statistic-content {
+  font-weight: 600;
+}
+
+.dashboard .stat-grid .ant-statistic-title,
+.dashboard-empty {
+  color: #5f6e65;
+}
+
+.dashboard .launch-head {
+  margin-bottom: 0;
+}
+
+.launch-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.launch-summary .launch-alerts {
+  color: #945400;
+}
+
+.dashboard .launch-items,
+.launch-completed,
+.dashboard .launch-checklist .ant-alert {
+  margin-top: 12px;
+}
+
+.dashboard .launch-items {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+}
+
+.dashboard .launch-item {
+  min-height: auto;
+  padding: 10px;
+  gap: 8px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.dashboard .launch-item > svg {
+  color: #b45309;
+}
+
+.dashboard .launch-item > div > span {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.launch-completed > summary {
+  color: #346147;
+  cursor: pointer;
+  width: fit-content;
+  line-height: 1.8;
+}
+
+.dashboard .ops-panel {
+  min-height: auto;
+}
+
+.dashboard .status-pills button {
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  font: inherit;
+}
+
+.dashboard .status-pills span {
+  display: block;
+  height: 100%;
+}
+
+@media (max-width: 760px) {
+  .dashboard .launch-checklist .ant-btn {
+    grid-column: auto;
+    min-height: 32px;
+  }
+
+  .dashboard .stat-grid .ant-statistic {
+    padding: 8px 12px;
+  }
+}

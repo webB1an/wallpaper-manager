@@ -14,19 +14,21 @@ import {
 } from "./channel.service";
 import { encryptSecret } from "../../common/crypto";
 
-function harness(errors: Array<Error | null>, options: { unavailable?: string[] } = {}) {
+function harness(errors: Array<Error | null>, options: { unavailable?: string[]; rejectDiagnostics?: boolean } = {}) {
   const secret = "fixture-secret-123456789012345678901234567890";
   const accounts = ["a", "b", "c"].map((id, index) => ({
     id,
-    label: id,
+    label: id === "b" ? "备用账号" : id,
     guildId: "guild",
     channelId: "board",
-    tokenCipher: encryptSecret(id, secret),
+    tokenCipher: encryptSecret(`token-${id}`, secret),
     unavailableAt: options.unavailable?.includes(id) ? new Date(2026, 9, 29) : null,
     lastAutoPublishAt: null,
     createdAt: new Date(2026, 0, index + 1),
   }));
   const calls: string[] = [];
+  const attempts: Array<{ accountId: string; accountLabel: string }> = [];
+  const callsBeforeAttempt: number[] = [];
   const notices: string[] = [];
   const marked: string[] = [];
   const cleared: string[] = [];
@@ -51,7 +53,7 @@ function harness(errors: Array<Error | null>, options: { unavailable?: string[] 
     } },
     runPublish: async (input: { token: string; guildId: string; channelId: string; content: string }) => {
       assert.equal(input.guildId, "guild"); assert.equal(input.channelId, "board"); assert.equal(input.content, "fixture");
-      calls.push(input.token);
+      calls.push(input.token.replace(/^token-/, ""));
       const error = errors[calls.length - 1];
       if (error) throw error;
       return { message: "成功", raw: {} };
@@ -59,11 +61,25 @@ function harness(errors: Array<Error | null>, options: { unavailable?: string[] 
   });
   return {
     calls,
+    attempts,
+    callsBeforeAttempt,
     notices,
     marked,
     cleared,
     lookups: () => lookups,
-    run: () => service.publish({ accountId: "a", content: "fixture", onAccountSwitch: async (message) => { notices.push(message); } }),
+    run: () => service.publish({
+      accountId: "a",
+      content: "fixture",
+      onAccountAttempt: async (account) => {
+        attempts.push(account);
+        callsBeforeAttempt.push(calls.length);
+        if (options.rejectDiagnostics) throw new ChannelAccountUnavailableError("进度写入失败");
+      },
+      onAccountSwitch: async (message) => {
+        notices.push(message);
+        if (options.rejectDiagnostics) throw new Error("进度写入失败");
+      },
+    }),
     test: () => service.testTextPublish("a", "fixture"),
   };
 }
@@ -72,7 +88,11 @@ test("explicit permission rejection switches to next same-board account", async 
   const h = harness([new ChannelPermissionDeniedError("暂无权限"), null]);
   const result = await h.run();
   assert.deepEqual(h.calls, ["a", "b"]);
+  assert.deepEqual(h.attempts, [{ accountId: "a", accountLabel: "a" }, { accountId: "b", accountLabel: "备用账号" }]);
+  assert.deepEqual(h.callsBeforeAttempt, [0, 1]);
   assert.equal(result.accountId, "b"); assert.equal(result.switchedAccounts, 1);
+  assert.equal(result.accountLabel, "备用账号");
+  assert.deepEqual(result.switchReasons, [{ accountId: "a", label: "a", reason: "permission" }]);
   assert.equal(h.notices.length, 1);
   // 版块权限不足不等于账号不可用：提示必须说明账号本身正常，否则列表里的“正常”会看起来像 bug。
   assert.match(result.message, /暂无该版块发帖权限/);
@@ -95,8 +115,21 @@ test("account test never silently switches to another account", async () => {
 });
 
 test("success never tries another account", async () => {
-  const h = harness([null]); await h.run();
+  const h = harness([null]);
+  const result = await h.run();
+  assert.deepEqual(h.attempts, [{ accountId: "a", accountLabel: "a" }]);
+  assert.equal(result.accountLabel, "a");
   assert.deepEqual(h.calls, ["a"]); assert.equal(h.lookups(), 0);
+});
+
+test("rejected diagnostics cannot skip, retry or mark a publishing account", async () => {
+  const h = harness([new ChannelPermissionDeniedError("暂无权限"), null], { rejectDiagnostics: true });
+  const result = await h.run();
+  assert.deepEqual(h.calls, ["a", "b"]);
+  assert.deepEqual(h.attempts, [{ accountId: "a", accountLabel: "a" }, { accountId: "b", accountLabel: "备用账号" }]);
+  assert.deepEqual(h.marked, []);
+  assert.equal(result.accountLabel, "备用账号");
+  assert.equal(result.switchedAccounts, 1);
 });
 
 test("all accounts denied stop after one attempt each", async () => {
@@ -109,6 +142,7 @@ test("an account marked unavailable is skipped without a wasted attempt", async 
   const h = harness([null], { unavailable: ["a"] });
   const result = await h.run();
   assert.deepEqual(h.calls, ["b"]);
+  assert.deepEqual(h.attempts, [{ accountId: "b", accountLabel: "备用账号" }]);
   assert.equal(result.accountId, "b");
   assert.equal(h.notices[0], "账号「a」此前已标记不可用（Token 失效），本次跳过");
   assert.match(result.message, /已切换 1 次账号/);
@@ -116,8 +150,9 @@ test("an account marked unavailable is skipped without a wasted attempt", async 
 
 test("every account marked unavailable fails fast without touching the platform", async () => {
   const h = harness([null], { unavailable: ["a", "b", "c"] });
-  await assert.rejects(h.run(), /3 个账号均已标记为不可用（a、b、c）/);
+  await assert.rejects(h.run(), /3 个账号均已标记为不可用（a、备用账号、c）/);
   assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.attempts, []);
 });
 
 test("an explicit account check still runs on a marked account", async () => {
@@ -147,10 +182,12 @@ test("a successful publish clears a stale unavailable flag", async () => {
 test("timeouts and ambiguous failures never trigger fallback", async () => {
   for (const error of [new Error("timeout"), new Error("fetch failed"), new Error("暂无权限")]) {
     const h = harness([error]); await assert.rejects(h.run());
+    assert.deepEqual(h.attempts, [{ accountId: "a", accountLabel: "a" }]);
     assert.deepEqual(h.calls, ["a"]); assert.equal(h.lookups(), 0);
   }
   const h = harness([new ChannelPermissionDeniedError("暂无权限"), new Error("timeout")]);
   await assert.rejects(h.run(), /timeout/); assert.deepEqual(h.calls, ["a", "b"]);
+  assert.deepEqual(h.attempts, [{ accountId: "a", accountLabel: "a" }, { accountId: "b", accountLabel: "备用账号" }]);
 });
 
 test("only structured rejection is retryable, never timeout output or title text", () => {

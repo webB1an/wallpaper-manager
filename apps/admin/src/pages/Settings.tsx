@@ -1,34 +1,52 @@
 import { useEffect, useState } from "react";
-import { Button, Form, Input, InputNumber, Select, Space, Switch, message } from "antd";
+import { Alert, Button, Form, Input, InputNumber, Select, Space, Switch, message } from "antd";
 import { request } from "../api";
 import { Header } from "../ui";
 import type { ChannelAccount, SystemSettings } from "../types";
 
+const sections = ["上传与发帖", "会员与商品", "文章与处理时段", "资源交付与权限"];
+
 export function Settings() {
   const [form] = Form.useForm<SystemSettings>();
   const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [reload, setReload] = useState(0);
   const [defaultChannelReady, setDefaultChannelReady] = useState(false);
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoadError("");
     Promise.all([
-      request<SystemSettings>("/api/admin/settings"),
-      request<ChannelAccount[]>("/api/admin/channels"),
+      request<SystemSettings>("/api/admin/settings", { signal }),
+      request<ChannelAccount[]>("/api/admin/channels", { signal }),
     ]).then(([settings, accounts]) => {
+      if (signal.aborted) return;
       const hasDefaultChannel = accounts.some((account) => account.isDefault);
       setDefaultChannelReady(hasDefaultChannel);
       form.setFieldsValue({
         ...settings,
         defaultAutoPublish: settings.defaultAutoPublish && hasDefaultChannel,
       });
-    });
-  }, [form]);
+      setReady(true);
+    }).catch(() => { if (!signal.aborted) setLoadError("未能读取当前设置，请重新加载后再编辑"); });
+    return () => controller.abort();
+  }, [form, reload]);
   return (
     <section>
-      <Header title="系统设置" subtitle="设置上传和发布流程的默认行为；上传时仍可针对当前批次临时调整。" />
+      <Header title="系统设置" subtitle="设置上传和发布的默认行为，上传时可针对当前批次临时调整。" />
+      {loadError && <Alert type="error" title={loadError} showIcon className="page-alert"
+        action={<Button onClick={() => setReload(value => value + 1)}>重新加载</Button>} />}
+      {!ready && !loadError && <div role="status">正在读取系统设置…</div>}
       <Form
         form={form}
+        style={{ display: ready ? undefined : "none" }}
+        disabled={!ready || loading}
+        scrollToFirstError={{ block: "center" }}
         layout="vertical"
         className="form-grid"
         onFinish={async (values) => {
+          if (!ready || loading) return;
           if (values.defaultAutoPublish && !defaultChannelReady) {
             message.warning("先配置默认腾讯频道账号，再开启默认自动发帖");
             return;
@@ -37,11 +55,17 @@ export function Settings() {
           try {
             await request("/api/admin/settings", { method: "PATCH", body: JSON.stringify(values) });
             message.success("系统设置已保存");
+          } catch (error) {
+            message.error(error instanceof Error ? error.message : "设置保存失败，请重试");
           } finally {
             setLoading(false);
           }
         }}
       >
+        <nav className="settings-nav" aria-label="设置分组">
+          {sections.map((section, index) => <Button key={section} size="small" onClick={() => document.getElementById(`section-${index}`)?.scrollIntoView()}>{section}</Button>)}
+        </nav>
+        <h2 className="settings-title" id="section-0">{sections[0]}</h2>
         <Form.Item label="默认上传后自动处理" name="defaultAutoProcess" valuePropName="checked">
           <Switch />
         </Form.Item>
@@ -86,6 +110,7 @@ export function Settings() {
             </Form.Item>
           </Space>
         </Form.Item>
+        <h2 className="settings-title" id="section-1">{sections[1]}</h2>
         <Form.Item label="激励视频下载模式" name="rewardDownloadType">
           <Select options={[
             { value: "daily10", label: "当天 10 次" },
@@ -148,6 +173,7 @@ export function Settings() {
           </Form.List>
           <div className="form-hint">先在微信后台创建并发布道具，再在这里填写完全一致的道具 ID 和价格。保存后立即生效，不需要修改服务器环境变量或重启。</div>
         </div>
+        <h2 className="settings-title" id="section-2">{sections[2]}</h2>
         <Form.Item label="启用 WallMuse 文章与公众号合集" name="wallMuseEnabled" valuePropName="checked" extra="保存后生效，无需重启。关闭后暂停后续文章处理并隐藏公开合集内容，已有文章和素材保留；已开始的处理步骤会完成。">
           <Switch />
         </Form.Item>
@@ -177,6 +203,7 @@ export function Settings() {
           </Form.List>
           <div className="form-hint">需要 AI 识别的上传任务会等待下一个空闲时段；手动填写标题的资源不受此限制，直接进入处理队列。混合批次仍按 AI 时段处理。格式 HH:mm，结束填 00:00 表示次日零点。</div>
         </div>
+        <h2 className="settings-title" id="section-3">{sections[3]}</h2>
         <div className="form-field">
           <div className="form-label">永久下载权益交付资源</div>
           <Form.List name="permanentDeliveryResources">
@@ -224,7 +251,10 @@ export function Settings() {
           </Form.List>
           <div className="form-hint">这些用户在小程序「我的」页会出现上传壁纸入口、详情页可下架壁纸，无需配置服务器环境变量。</div>
         </div>
-        <Button htmlType="submit" type="primary" loading={loading}>保存设置</Button>
+        <div className="settings-footer">
+          <Button type="link" onClick={() => window.scrollTo(0, 0)}>返回顶部</Button>
+          <Button htmlType="submit" type="primary" loading={loading}>保存设置</Button>
+        </div>
       </Form>
     </section>
   );

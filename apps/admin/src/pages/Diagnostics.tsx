@@ -1,19 +1,33 @@
 import { useEffect, useState } from "react";
-import { Button, Space, Table, Tag } from "antd";
+import { Alert, Button, Space, Table, Tag, message } from "antd";
 import { CloudUpload, Copy, HardDrive, RadioTower } from "lucide-react";
 import { request } from "../api";
 import { copyText } from "../format";
 import { Header, DiagnosticMessage, DiagnosticStatusTag } from "../ui";
 import type { DiagnosticItem, LibraryPreset, ReadinessReport } from "../types";
+import "../stack-table.css";
+import "./Diagnostics.css";
+
+const statusOrder = { fail: 0, warn: 1, ok: 2 };
+
+function copyDiagnostic(value: string, success: string) {
+  return copyText(value, success).catch(() => message.error("复制失败，请检查剪贴板权限"));
+}
 
 export function Diagnostics({ onNavigate, onOpenLibrary }: { onNavigate: (key: string) => void; onOpenLibrary: (preset?: LibraryPreset) => void }) {
   const [items, setItems] = useState<DiagnosticItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [reportLoading, setReportLoading] = useState(false);
   const load = async () => {
     setLoading(true);
+    setLoadError(false);
     try {
-      setItems(await request<DiagnosticItem[]>("/api/admin/diagnostics"));
+      const results = await request<DiagnosticItem[]>("/api/admin/diagnostics");
+      setItems(results.sort((a, b) => statusOrder[a.status] - statusOrder[b.status]));
+    } catch {
+      setItems([]);
+      setLoadError(true);
     } finally {
       setLoading(false);
     }
@@ -22,7 +36,9 @@ export function Diagnostics({ onNavigate, onOpenLibrary }: { onNavigate: (key: s
     setReportLoading(true);
     try {
       const data = await request<ReadinessReport>("/api/admin/readiness");
-      await copyText(data.report, "上线报告已复制");
+      await copyDiagnostic(data.report, "上线报告已复制");
+    } catch {
+      message.error("上线报告加载失败，请重试");
     } finally {
       setReportLoading(false);
     }
@@ -32,22 +48,28 @@ export function Diagnostics({ onNavigate, onOpenLibrary }: { onNavigate: (key: s
   const warnCount = items.filter((item) => item.status === "warn").length;
   const failCount = items.filter((item) => item.status === "fail").length;
   return (
-    <section>
+    <section className="diagnostics">
       <Header title="上线诊断" subtitle="检查数据库、Redis、网盘工具、AI、panapi 和频道发布依赖是否已经就绪。" />
       <Space className="toolbar">
         <Button type="primary" onClick={load} loading={loading}>重新检查</Button>
         <Button icon={<Copy size={14} />} onClick={copyReadinessReport} loading={reportLoading}>复制上线报告</Button>
-        <Tag color="gold">正常 {okCount}</Tag>
-        <Tag color={warnCount ? "gold" : "default"}>提醒 {warnCount}</Tag>
-        <Tag color={failCount ? "red" : "default"}>失败 {failCount}</Tag>
+        {items.length > 0 && (
+          <Space size={6}>
+            <Tag color={failCount ? "red" : "default"}>失败 {failCount}</Tag>
+            <Tag color={warnCount ? "gold" : "default"}>提醒 {warnCount}</Tag>
+            <Tag color="green">正常 {okCount}</Tag>
+          </Space>
+        )}
       </Space>
+      {loadError && <Alert className="page-alert" showIcon type="error" title="诊断加载失败，请重新检查。" />}
       <LaunchFinalSteps items={items} onNavigate={onNavigate} />
-      <Table rowKey="key" loading={loading} dataSource={items} pagination={false} columns={[
-        { title: "项目", dataIndex: "label", width: 220 },
-        { title: "状态", dataIndex: "status", width: 120, render: (status) => <DiagnosticStatusTag status={status} /> },
+      {!loadError && <Table className="stack-table" tableLayout="fixed" size="middle" rowKey="key" loading={loading} dataSource={items}
+        locale={{ emptyText: loading ? "正在检查…" : "暂无诊断结果，请重新检查。" }} pagination={false} columns={[
+        { title: "项目", dataIndex: "label", width: 180 },
+        { title: "状态", dataIndex: "status", width: 80, render: (status) => <DiagnosticStatusTag status={status} /> },
         { title: "说明", render: (_, row) => <DiagnosticMessage value={row.message} command={row.command} /> },
         { title: "操作", width: 220, render: (_, row) => <DiagnosticActions row={row} onNavigate={onNavigate} onOpenLibrary={onOpenLibrary} /> },
-      ]} />
+      ]} />}
       <MiniProgramReleaseGuide />
     </section>
   );
@@ -84,14 +106,14 @@ export function LaunchFinalSteps({ items, onNavigate }: { items: DiagnosticItem[
       actionText: "去腾讯频道",
     },
   ];
-  const visible = steps.filter((step) => step.diagnostic?.status !== "ok");
+  const visible = steps.filter((step) => step.diagnostic && step.diagnostic.status !== "ok");
   if (!visible.length) return null;
   return (
     <div className="final-steps">
       <div className="final-steps-head">
         <div>
           <strong>上线收尾</strong>
-          <span>这些账号需要在管理端完成授权；全部完成后再重新检查。</span>
+          <span>请根据提示检查账号，处理后重新检查。</span>
         </div>
         <Tag color="gold">剩余 {visible.length} 项</Tag>
       </div>
@@ -128,9 +150,9 @@ export function MiniProgramReleaseGuide() {
         <span>AppID 填入项目配置；微信后台只配置 API 域名，短链域名只作为文本展示。</span>
       </div>
       <Space wrap>
-        <Button size="small" icon={<Copy size={14} />} onClick={() => copyText("https://wall-api.wdbzk.com", "API 域名已复制")}>复制 API 域名</Button>
-        <Button size="small" icon={<Copy size={14} />} onClick={() => copyText("https://r.wdbzk.com", "短链域名已复制")}>复制短链域名</Button>
-        <Button size="small" icon={<Copy size={14} />} onClick={() => copyText(checklist, "小程序发布清单已复制")}>复制清单</Button>
+        <Button size="small" icon={<Copy size={14} />} onClick={() => copyDiagnostic("https://wall-api.wdbzk.com", "API 域名已复制")}>复制 API 域名</Button>
+        <Button size="small" icon={<Copy size={14} />} onClick={() => copyDiagnostic("https://r.wdbzk.com", "短链域名已复制")}>复制短链域名</Button>
+        <Button size="small" icon={<Copy size={14} />} onClick={() => copyDiagnostic(checklist, "小程序发布清单已复制")}>复制清单</Button>
       </Space>
       <div className="release-guide-grid">
         <span>request</span><code>https://wall-api.wdbzk.com</code>
@@ -147,7 +169,7 @@ export function DiagnosticActions({ row, onNavigate, onOpenLibrary }: { row: Dia
   return (
     <Space size={8} wrap>
       {action ? <Button size="small" type={row.status === "fail" ? "primary" : "default"} onClick={action.onClick}>{action.label}</Button> : null}
-      {row.command ? <Button size="small" icon={<Copy size={14} />} onClick={() => copyText(row.command || "", "命令已复制")}>复制命令</Button> : null}
+      {row.command ? <Button size="small" icon={<Copy size={14} />} onClick={() => copyDiagnostic(row.command || "", "命令已复制")}>复制命令</Button> : null}
     </Space>
   );
 }

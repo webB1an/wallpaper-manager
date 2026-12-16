@@ -18,10 +18,10 @@ export class TasksController {
   }
 
   @Get()
-  async list(@Query() query: { page?: number; pageSize?: number; status?: TaskStatus; type?: TaskType }) {
+  async list(@Query() query: { page?: number; pageSize?: number; status?: TaskStatus; type?: TaskType; view?: string }) {
     const status = optionalEnum(query.status, TaskStatus, "任务状态");
     const type = optionalEnum(query.type, TaskType, "任务类型");
-    return { code: 200, data: await this.tasks.list(Number(query.page || 1), Number(query.pageSize || 50), { status, type }) };
+    return { code: 200, data: await this.tasks.list(Number(query.page || 1), Number(query.pageSize || 50), { status, type, queueView: query.view === "queue" }) };
   }
 
   /** 手动触发一次过期任务清理（调度器每 6 小时自动做一次，这里只用于运维立刻释放）。 */

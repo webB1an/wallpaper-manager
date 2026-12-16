@@ -147,7 +147,7 @@ export class OldCoverImportService {
       orderBy: { createdAt: "asc" },
       take: Math.min(200, Math.max(1, limit)),
     });
-    const task = await this.tasks.create("ai_classify", { limit, selected: selected.length }, "开始 AI 重识别旧封面");
+    const task = await this.tasks.create("ai_classify", { limit, selected: selected.length, origin: "legacy_cover" }, "开始 AI 重识别旧封面");
     let classified = 0;
     let rejected = 0;
     let failed = 0;

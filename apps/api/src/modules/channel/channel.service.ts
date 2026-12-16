@@ -29,9 +29,18 @@ interface PublishInput {
   imagePaths?: string[];
   videoPaths?: string[];
   topicNames?: string[];
+  onAccountAttempt?: (account: { accountId: string; accountLabel: string }) => Promise<void>;
   onAccountSwitch?: (message: string) => Promise<void>;
   /** 账号体检（纯文字测试）时关闭切换：只验证指定账号本身，避免“测试成功但其实是别的账号发的”。 */
   allowAccountSwitch?: boolean;
+}
+
+async function notifyPublishProgress<T>(callback: ((value: T) => Promise<void>) | undefined, value: T) {
+  try {
+    await callback?.(value);
+  } catch {
+    // 进度通知失败不能阻断发帖，也不能误判为平台拒绝而换号重发。
+  }
 }
 
 export type ChannelSwitchReason = "unavailable" | "permission";
@@ -271,17 +280,19 @@ export class ChannelService {
         );
       }
       switched.push({ accountId: account.id, label: account.label, reason: "unavailable" });
-      await input.onAccountSwitch?.(`账号「${account.label}」此前已标记不可用（Token 失效），本次跳过`);
+      await notifyPublishProgress(input.onAccountSwitch, `账号「${account.label}」此前已标记不可用（Token 失效），本次跳过`);
       candidates.length = 0;
       candidates.push(...healthy);
     }
 
     for (let index = 0; index < candidates.length; index++) {
       const current = candidates[index];
+      const token = decryptSecret(current.tokenCipher, this.secret());
+      await notifyPublishProgress(input.onAccountAttempt, { accountId: current.id, accountLabel: current.label });
       let result: Awaited<ReturnType<ChannelService["runPublish"]>>;
       try {
         result = await this.runPublish({
-          token: decryptSecret(current.tokenCipher, this.secret()),
+          token,
           guildId: account.guildId,
           channelId: account.channelId,
           content: input.content,
@@ -306,7 +317,7 @@ export class ChannelService {
         if (!next) throw new ChannelPublishRejectedError(`同板块 ${candidates.length} 个账号均无法发帖，已停止：${error.message}`);
         switched.push({ accountId: current.id, label: current.label, reason: unavailable ? "unavailable" : "permission" });
         const accountState = unavailable ? `${why}，已标记为不可用` : `${why}，账号本身正常`;
-        await input.onAccountSwitch?.(`账号「${current.label}」${accountState}，切换到「${next.label}」发帖`);
+        await notifyPublishProgress(input.onAccountSwitch, `账号「${current.label}」${accountState}，切换到「${next.label}」发帖`);
         continue;
       }
       // 发帖成功说明账号可用：清掉历史不可用标记。
@@ -315,6 +326,7 @@ export class ChannelService {
       return {
         ...result,
         accountId: current.id,
+        accountLabel: current.label,
         switchedAccounts: switched.length,
         switchReasons: switched,
         message: switched.length ? `腾讯频道发布成功（${describeChannelSwitches(switched)}）` : result.message,

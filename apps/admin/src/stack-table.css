@@ -1,0 +1,88 @@
+/* Narrow admin tables keep each row and its actions together. */
+@container (max-width: 840px) {
+  .stack-table .ant-table,
+  .stack-table .ant-table-content table,
+  .stack-table .ant-table-tbody,
+  .stack-table .ant-table-placeholder,
+  .stack-table .ant-table-placeholder > td {
+    display: block;
+    background: none;
+  }
+
+  .stack-table .ant-table-content colgroup,
+  .stack-table .ant-table-thead {
+    display: none;
+  }
+
+  .stack-table .ant-table-tbody > .ant-table-row {
+    display: grid;
+    gap: 9px;
+    background: #fff;
+    margin-bottom: 10px;
+    border: 1px solid #e2e6dd;
+    border-radius: 8px;
+    padding: 14px;
+  }
+
+  .stack-table .ant-table .ant-table-tbody > tr.ant-table-row > td.ant-table-cell {
+    display: block;
+    padding: 0;
+    min-width: 0;
+    background: none;
+    border: 0;
+  }
+
+  .stack-table .ant-table-pagination {
+    flex-wrap: wrap;
+  }
+}
+
+.record-list {
+  container-type: inline-size;
+}
+
+.record-list .record-field small,
+.record-list .record-note {
+  display: block;
+  margin-top: 3px;
+  color: #5f6e65;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.record-list .record-field .ant-tag {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  margin: 0;
+}
+
+@container (max-width: 840px) {
+  .record-list .ant-table-content {
+    --table-min-width: 100%;
+  }
+
+  .record-list .stack-table .ant-table .ant-table-tbody > tr.ant-table-row > td.record-field[data-label]:not([data-label="操作"]) {
+    display: grid;
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 0 8px;
+    line-height: 1.55;
+    justify-items: start;
+  }
+
+  .record-field[data-label]:not([data-label="操作"])::before {
+    content: attr(data-label);
+    color: #66746b;
+    font-size: 13px;
+  }
+
+  .record-list .record-field[data-label="操作"] > :first-child {
+    width: 100%;
+    padding-top: 9px;
+    border-top: 1px solid #edf0e9;
+  }
+
+  .record-list .ant-btn-sm {
+    min-height: 32px;
+  }
+}

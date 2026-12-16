@@ -79,7 +79,7 @@ test("uploads resume at storage without repeating AI or an already completed cha
       storage: { syncWallpaperResumable: async () => { if (++calls.storage === 1) throw new Error("fixture upload failed"); return [{ ok: true }]; } },
       getSettings: async () => ({ uploadMultiPostMode: "merge", separatePostGapMinSeconds: 0, separatePostGapMaxSeconds: 0, batchPostGapMinSeconds: 0, batchPostGapMaxSeconds: 0 }),
       assertWallpapersCanPublish: async () => undefined,
-      publishWallpaperToChannel: async () => { calls.publish++; return { ok: true }; },
+      publishWallpaperToChannel: async () => { calls.publish++; return { ok: true, accountId: "b", accountLabel: "实际账号" }; },
       removeUploadedFile: async () => undefined,
     }) as AdminService;
     await assert.rejects(service.runProcessWallpaper("w", "t"), /fixture upload failed/);
@@ -88,6 +88,8 @@ test("uploads resume at storage without repeating AI or an already completed cha
     await service.runProcessWallpaper("w", "t");
     assert.deepEqual(calls, { ai: 1, storage: 2, publish: 1 });
     assert.equal(task.status, "success");
+    assert.equal(task.payload.uploadCheckpoints.w.publication.accountLabel, "实际账号");
+    assert.match(task.message, /^发帖账号「实际账号」 · 已补齐处理结果/);
   } finally { assert.ok(resolve(temp).startsWith(root + sep)); await rm(temp, { recursive: true }); }
 });
 

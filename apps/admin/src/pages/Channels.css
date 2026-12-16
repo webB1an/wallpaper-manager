@@ -1,0 +1,189 @@
+.channel-page {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+
+.channel-identity, .channel-target {
+  display: grid;
+  gap: 4px;
+}
+
+.channel-identity > div, .channel-participation, .channel-actions,
+.board-title, .board-title label, .board-toolbar, .board-meta, .board-actions, .board-sources > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.channel-identity .ant-tag, .board-sources .ant-tag {
+  margin: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.channel-identity span:not(.ant-tag), .channel-target span, .channel-participation > span,
+.board-toolbar > span, .board-meta, .board-title > div > span, .board-source-settings p,
+.board-result > span, .board-sources > span, .board-source-settings summary > span {
+  color: #5f6e65;
+  font-size: 13px;
+}
+
+.board-title, .board-toolbar {
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.board-toolbar {
+  margin-bottom: 14px;
+}
+
+.board-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 450px), 1fr));
+  gap: 14px;
+}
+
+.board-card, .board-source-settings {
+  background: #fff;
+  border: 1px solid #e2e6dd;
+  border-radius: 10px;
+}
+
+.board-card {
+  min-width: 0;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.board-title > div {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.board-title strong {
+  display: block;
+  font-size: 17px;
+}
+
+.board-meta {
+  gap: 4px 16px;
+  padding-block: 10px;
+  border-block: 1px solid #edf0e9;
+  font-variant-numeric: tabular-nums;
+}
+
+.channel-warning {
+  color: #ac3c11;
+}
+
+.board-result, .board-sources {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.board-result > div {
+  white-space: pre-wrap;
+}
+
+.board-preview {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.board-result .ant-btn-link {
+  padding-inline: 0;
+}
+
+.board-actions {
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+.board-source-settings {
+  margin-top: 16px;
+  padding: 0 18px;
+}
+
+.board-source-settings summary {
+  padding-block: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.board-source-settings summary > span {
+  margin-left: 6px;
+  font-weight: 400;
+}
+
+.board-source-settings p {
+  margin: 0 0 12px;
+}
+
+.board-source-settings .source-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+}
+
+.board-source-settings .form-hint {
+  margin-left: 0;
+}
+
+.board-source-settings .source-row > div {
+  min-width: 0;
+}
+
+.board-source-settings .ant-switch {
+  flex-shrink: 0;
+}
+
+@container (max-width: 840px) {
+  .channel-participation::before {
+    content: "参与自动发帖";
+  }
+
+  .channel-target {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .channel-target > span::after {
+    content: " / ";
+  }
+
+  .channel-actions {
+    padding-top: 10px;
+    border-top: 1px solid #edf0e9;
+  }
+
+  .channel-actions .ant-btn {
+    height: 32px;
+  }
+}
+
+@container (max-width: 480px) {
+  .board-card, .board-source-settings .source-row {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .board-source-settings {
+    padding-inline: 12px;
+  }
+
+  .board-sources, .board-result {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .board-actions .ant-btn {
+    padding-inline: 12px;
+  }
+}

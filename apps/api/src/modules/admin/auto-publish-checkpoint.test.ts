@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { AdminService } from "./admin.service";
 import { AutoPublishCheckpoint, AutoPublishStage, canResumeAutoPublish } from "./auto-publish-checkpoint";
-import { ChannelPermissionDeniedError } from "../channel/channel.service";
+import { ChannelPermissionDeniedError, type ChannelService } from "../channel/channel.service";
 
 const analysis = { title: "fixture", safe: true, sensitiveFlags: [], tags: ["fixture"] };
 const board = { id: "board", source: "wallpost", sourceConfig: {}, guildId: "guild", channelId: "channel" };
@@ -35,7 +35,7 @@ async function runFixture(stage: AutoPublishStage, publishError?: Error) {
     const stages: string[] = [];
     const updates: Record<string, unknown>[] = [];
     const checkpoint: AutoPublishCheckpoint = { version: 1, stage, source: "wallpost", wallpaperId: "wallpaper", analysis,
-      ...(stage === "published" ? { publication: { accountId: "account" } } : {}),
+      ...(stage === "published" ? { publication: { accountId: "account", accountLabel: "历史号" } } : {}),
     };
     const service = Object.assign(Object.create(AdminService.prototype), {
       autoDownloadRunning: false,
@@ -53,8 +53,16 @@ async function runFixture(stage: AutoPublishStage, publishError?: Error) {
       tasks: { update: async (_id: string, data: Record<string, unknown>) => { updates.push(data); } },
       analyzeNow: async () => { calls.ai++; return analysis; },
       storage: { syncWallpaper: async () => { calls.storage++; return [{ ok: true }]; } },
-      pickAutoPublishAccount: async () => ({ id: "account" }),
-      channel: { publish: async () => { calls.publish++; if (publishError) throw publishError; return { accountId: "account", switchedAccounts: 0 }; } },
+      pickAutoPublishAccount: async () => ({ id: "account", label: "首选" }),
+      channel: { publish: async (input: Parameters<ChannelService["publish"]>[0]) => {
+        calls.publish++;
+        assert.equal(input.accountId, "account");
+        await input.onAccountAttempt?.({ accountId: "account", accountLabel: "首选" });
+        const replacement = { accountId: "alternate", accountLabel: "备用" };
+        await input.onAccountAttempt?.(replacement);
+        if (publishError) throw publishError;
+        return { ...replacement, switchedAccounts: 1 };
+      } },
       removeUploadedFile: async () => { calls.clean++; },
     }) as AdminService;
     const result = await service.runAutoPublishBoard(board, { id: randomUUID(), checkpoint });
@@ -70,12 +78,17 @@ test("resuming at publish does not download, classify or upload again", async ()
   assert.equal(h.result.ok, true);
   assert.deepEqual(h.calls, { ai: 0, storage: 0, publish: 1, clean: 1 });
   assert.deepEqual(h.stages, ["publish_inflight", "published"]);
+  assert.match(String(h.updates[0].message), /^预计发帖账号「首选」/);
+  assert.match(String(h.updates.at(-2)?.message), /^尝试发帖账号「备用」/);
+  assert.match(String(h.updates.at(-1)?.message), /^发帖账号「备用」/);
+  assert.equal((h.updates.at(-1)?.result as { accountId: string }).accountId, "alternate");
 });
 
 test("a saved publication receipt only finalizes local status, even without an original", async () => {
   const h = await runFixture("published");
   assert.equal(h.result.ok, true);
   assert.deepEqual(h.calls, { ai: 0, storage: 0, publish: 0, clean: 0 });
+  assert.match(String(h.updates.at(-1)?.message), /^发帖账号「历史号」/);
 });
 
 test("resuming AI or storage executes only the remaining stages", async () => {
@@ -93,6 +106,9 @@ test("resuming AI or storage executes only the remaining stages", async () => {
 test("publish timeout is not resumable; an explicit permission denial is", async () => {
   const timeout = await runFixture("publish", new Error("timeout"));
   assert.equal(timeout.result.ok, false);
+  assert.match(String(timeout.updates.at(-1)?.message), /^尝试发帖账号「备用」/);
+  assert.deepEqual((timeout.updates.at(-1)?.result as { lastPublishAttempt: unknown }).lastPublishAttempt,
+    { accountId: "alternate", accountLabel: "备用" });
   assert.equal((timeout.updates.at(-1)?.result as { resumable: boolean }).resumable, false);
   assert.deepEqual(timeout.stages, ["publish_inflight", "publish_inflight"]);
   assert.equal((timeout.updates.at(-1)?.result as { failures: Array<{ error: string }> }).failures[0].error, "timeout");

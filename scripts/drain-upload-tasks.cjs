@@ -20,7 +20,10 @@ async function main() {
   const deadline = Date.now() + budget;
   try {
     do {
-      const count = await db.task.count({ where: { type: { in: ["upload_asset", "auto_publish"] }, status: "running" } });
+      const count = await db.task.count({ where: { OR: [
+        { type: { in: ["upload_asset", "auto_publish"] }, status: "running" },
+        { type: "channel_publish", status: { in: ["queued", "running"] } },
+      ] } });
       if (!count) { console.log("No running publishing tasks; ready to restart."); return; }
       if (Date.now() >= deadline) { console.log(`Drain budget reached with ${count} running task(s); restart will use durable checkpoints.`); return; }
       await delay(Math.min(3000, deadline - Date.now()));

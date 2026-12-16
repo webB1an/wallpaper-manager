@@ -12,6 +12,7 @@ export interface UploadCheckpoint {
   version: 1;
   stage: "analysis" | "storage" | "resources" | "resource_inflight" | "channel" | "channel_inflight" | "done" | "skipped";
   analysis?: WallpaperAnalysis;
+  publication?: { accountId: string; accountLabel?: string };
   drives: Partial<Record<"baidu" | "quark", DriveCheckpoint>>;
 }
 export function canResumeUpload(value: unknown): boolean {

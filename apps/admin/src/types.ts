@@ -24,6 +24,7 @@ export type TaskItem = {
   type: string;
   status: string;
   progress: number;
+  sourceLabels?: string[];
   message?: string;
   error?: string;
   result?: { warnings?: string[]; resumable?: boolean; stage?: string; expired?: boolean; bridgeExpired?: boolean; needsUploadConfirmation?: boolean; legacyConfirmation?: boolean };

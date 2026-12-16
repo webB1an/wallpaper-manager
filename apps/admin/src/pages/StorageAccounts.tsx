@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Form, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tabs, Tag, message } from "antd";
+import { Alert, Button, Form, Input, Modal, Popconfirm, Select, Space, Switch, Tabs, Tag, message } from "antd";
 import { Copy } from "lucide-react";
 import { request } from "../api";
-import { copyText, providerText } from "../format";
+import { RecordTable } from "../RecordTable";
+import { copyText, providerText, taskTime } from "../format";
 import { Header } from "../ui";
 import type { StorageAccount } from "../types";
 
@@ -38,7 +39,19 @@ export function StorageAccounts() {
   const isBaidu = authTarget?.provider === "baidu";
   const [renameTarget, setRenameTarget] = useState<{ id: string; label: string } | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  const load = () => request<StorageAccount[]>("/api/admin/storage-accounts").then(setItems);
+  const [busy, setBusy] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const load = () => request<StorageAccount[]>("/api/admin/storage-accounts")
+    .then(accounts => { setItems(accounts); setLoaded(true); setLoadError(""); })
+    .catch(() => setLoadError("网盘账号加载失败，请刷新重试"));
+  const update = async (key: string, action: () => Promise<void>) => {
+    if (busy || authTarget) return;
+    setBusy(key);
+    try { await action(); } catch (error) {
+      message.error(authErrorText(error, "网盘账号操作失败，请检查后重试"));
+    } finally { setBusy(""); }
+  };
   useEffect(() => { void load(); }, []);
 
   useEffect(() => () => authRequest.current?.abort(), []);
@@ -101,16 +114,17 @@ export function StorageAccounts() {
   };
 
   const openAuth = (account: StorageAccount) => {
-    if (authTarget || authRequest.current) return;
+    if (busy || authTarget || authRequest.current) return;
     setAuthTarget(account);
     if (account.provider === "quark") void requestAuth(account, "start");
   };
 
-  const probe = async (account: StorageAccount) => {
-    await request(`/api/admin/storage-accounts/${account.id}/probe`, { method: "POST" });
-    message.success("探活完成");
-    await load();
-  };
+  const probe = (account: StorageAccount) => update(account.id, async () => {
+    const result = await request<StorageAccount>(`/api/admin/storage-accounts/${account.id}/probe`, { method: "POST" });
+    setItems(rows => rows.map(row => row.id === result.id ? result : row));
+    if (result.lastProbeOk === true) message.success("探活通过，账号可用");
+    else message.warning("探活未通过，请查看最近探活结果");
+  });
   const openRename = (account: StorageAccount) => {
     setRenameTarget({ id: account.id, label: account.label });
     setRenameValue(account.label);
@@ -122,10 +136,12 @@ export function StorageAccounts() {
       message.warning("账号名称不能为空");
       return;
     }
-    await request(`/api/admin/storage-accounts/${renameTarget.id}`, { method: "PATCH", body: JSON.stringify({ label }) });
-    message.success("账号名称已更新");
-    setRenameTarget(null);
-    await load();
+    await update("rename", async () => {
+      await request(`/api/admin/storage-accounts/${renameTarget.id}`, { method: "PATCH", body: JSON.stringify({ label }) });
+      message.success("账号名称已更新");
+      setRenameTarget(null);
+      await load();
+    });
   };
   const openCreateAccount = (provider: StorageAccount["provider"]) => {
     form.setFieldsValue({ provider, isDefault: false });
@@ -144,6 +160,7 @@ export function StorageAccounts() {
   return (
     <section>
       <Header title="网盘账号" subtitle="百度和夸克都在管理端页面完成授权，支持多账号并按网盘类型设置默认同步账号。" />
+      {loadError && <Alert type="error" className="page-alert" title={loadError} action={<Button onClick={load}>刷新</Button>} />}
       <div className="storage-readiness">
         {storageReadiness.map((item) => (
           <div key={item.provider} className={`storage-readiness-card${item.defaultAccount && item.usable ? " is-ready" : ""}`}>
@@ -151,84 +168,81 @@ export function StorageAccounts() {
               <strong>{item.title}</strong>
               <span>{item.description}</span>
             </div>
-            <div className="storage-readiness-meta">
-              <Tag color={item.defaultAccount ? "green" : "gold"}>{item.defaultAccount ? `默认：${item.defaultAccount.label}` : "缺默认账号"}</Tag>
-              <Tag color={item.usable ? "green" : item.accounts.length ? "gold" : "default"}>{item.accounts.length ? `${item.accounts.length} 个账号` : "未新增"} · {item.usable ? "已探活" : item.defaultAccount?.lastProbeOk === false ? "待授权" : "待探活"}</Tag>
-            </div>
+            {loaded && <div className="storage-readiness-meta">
+              <Tag color={item.usable ? "green" : "gold"}>{item.defaultAccount ? `默认：${item.defaultAccount.label}` : "缺默认账号"}</Tag>
+              <Tag color={item.usable ? "green" : item.accounts.length ? "gold" : "default"}>{item.accounts.length ? `${item.accounts.length} 个账号` : "未新增"} · {item.usable ? "已探活" : item.defaultAccount?.lastProbeOk === false ? "探活未通过" : "待探活"}</Tag>
+            </div>}
             <Button size="small" type={item.defaultAccount && item.usable ? "default" : "primary"} onClick={() => openCreateAccount(item.provider)}>
               新增{providerText(item.provider)}账号
             </Button>
           </div>
         ))}
       </div>
-      <Alert
-        className="page-alert"
-        type="info"
-        showIcon
-        message="每种网盘的第一个账号会自动设为默认；每个账号使用独立授权态，多账号场景可以手动切换默认账号，上传批次也可以临时指定账号。"
-      />
       <Tabs activeKey={activeTab} onChange={setActiveTab} items={[
         {
           key: "accounts",
           label: "账号列表",
           children: <>
-            {!items.length && (
+            {loaded && !items.length && (
               <Alert
                 className="page-alert"
                 type="warning"
                 showIcon
-                message="还没有网盘账号"
+                title="还没有网盘账号"
                 description="新增百度或夸克账号后，在管理端页面完成授权并设为默认，上传处理才会使用对应账号同步网盘。"
                 action={<Button size="small" type="primary" onClick={() => setActiveTab("new")}>新增账号</Button>}
               />
             )}
-            <Table rowKey="id" dataSource={items} columns={[
-              { title: "名称", dataIndex: "label" },
-              { title: "类型", dataIndex: "provider", render: providerText },
-              { title: "授权账号", dataIndex: "accountName", render: (value) => value || <span className="muted-text">未识别</span> },
-              { title: "默认", dataIndex: "isDefault", render: (value) => value ? <Tag color="gold">默认</Tag> : null },
+            {(!!items.length || (!loaded && !loadError)) && <RecordTable<StorageAccount> rowKey="id" loading={!loaded} dataSource={items} columns={[
+              { title: "网盘账号", width: "24%", render: (_, row) => <div>
+                <strong>{row.label}</strong>
+                <small>{providerText(row.provider)} {row.isDefault && <Tag color="gold">默认</Tag>}</small>
+              </div> },
+              { title: "授权账号", width: "17%", dataIndex: "accountName", render: (value) => value || <span className="muted-text">未识别</span> },
               {
-                title: "状态",
-                render: (_, row) => row.lastProbeOk == null
-                  ? <Tag>{row.lastProbeAt ? "状态未知" : "未探活"}</Tag>
-                  : row.lastProbeOk
-                    ? <Tag color="gold">可用</Tag>
-                    : <Tag color="red">不可用</Tag>,
+                title: "最近探活",
+                render: (_, row) => <div>
+                  {row.lastProbeOk == null
+                    ? <Tag>{row.lastProbeAt ? "状态未知" : "未探活"}</Tag>
+                    : row.lastProbeOk ? <Tag color="green">可用</Tag> : <Tag color="red">不可用</Tag>}
+                  {row.lastProbeAt && <small>{taskTime(row.lastProbeAt)}</small>}
+                  {row.lastProbeMessage && <small>{row.lastProbeMessage}</small>}
+                </div>,
               },
-              { title: "最近探活", render: (_, row) => <small>{row.lastProbeMessage || "暂无"}</small> },
               {
                 title: "操作",
-                width: 360,
+                width: "32%",
                 render: (_, row) => <Space wrap>
-                  {row.isDefault ? null : <Button size="small" onClick={async () => {
+                  <Button size="small" loading={loadingAuth === "start" && authTarget?.id === row.id} type={row.lastProbeOk === true ? "default" : "primary"} disabled={!!busy || !!authTarget} onClick={() => openAuth(row)}>授权</Button>
+                  <Button size="small" loading={busy === row.id} disabled={!!busy || !!authTarget} onClick={() => probe(row)}>探活</Button>
+                  {!row.isDefault && <Button size="small" disabled={!!busy || !!authTarget} onClick={() => update("default", async () => {
                     await request(`/api/admin/storage-accounts/${row.id}/default`, { method: "POST" });
                     await load();
-                  }}>设为默认</Button>}
-                  <Button size="small" loading={loadingAuth === "start" && authTarget?.id === row.id} disabled={Boolean(authTarget)} onClick={() => openAuth(row)}>授权</Button>
-                  <Button size="small" onClick={() => probe(row)}>探活</Button>
-                  <Button size="small" onClick={() => openRename(row)}>改名</Button>
-                  <Popconfirm title="删除这个网盘账号？" description="未使用账号会直接移除；已有资源链接的账号会被停用并清理授权文件，资源链接不会被删除。" okText="删除" cancelText="取消" onConfirm={async () => {
+                  })}>设为默认</Button>}
+                  <Button size="small" disabled={!!busy || !!authTarget} onClick={() => openRename(row)}>改名</Button>
+                  <Popconfirm title="删除这个网盘账号？" description="未使用账号会直接移除；已有资源链接的账号会被停用并清理授权文件，资源链接不会被删除。" okText="删除" cancelText="取消" styles={{ root: { maxWidth: "min(360px, calc(100vw - 24px))" } }} onConfirm={() => update("delete", async () => {
                     await request(`/api/admin/storage-accounts/${row.id}`, { method: "DELETE" });
                     message.success("网盘账号已删除");
                     await load();
-                  }}>
-                    <Button size="small" danger>删除</Button>
+                  })}>
+                    <Button size="small" disabled={!!busy || !!authTarget} danger>删除</Button>
                   </Popconfirm>
                 </Space>,
               },
-            ]} />
+            ]} />}
           </>,
         },
         {
           key: "new",
           label: "新增账号",
-          children: <Form form={form} layout="vertical" className="form-grid" initialValues={{ provider: "quark", isDefault: false }} onFinish={async (values) => {
+          children: <Form form={form} layout="vertical" className="form-grid" initialValues={{ provider: "quark", isDefault: false }} onFinish={values => update("create", async () => {
             await request("/api/admin/storage-accounts", { method: "POST", body: JSON.stringify(values) });
             form.resetFields();
             await load();
             setActiveTab("accounts");
             message.success("网盘账号已创建，请继续授权");
-          }}>
+          })}>
+            <Alert className="page-alert" type="info" showIcon title="每种网盘的第一个账号会自动设为默认。每个账号使用独立授权态，上传时可以临时选择账号。" />
             <Form.Item label="网盘类型" name="provider" rules={[{ required: true }]}>
               <Select options={[
                 { value: "quark", label: "夸克" },
@@ -237,7 +251,7 @@ export function StorageAccounts() {
             </Form.Item>
             <Form.Item label="账号名称" name="label" rules={[{ required: true }]}><Input placeholder="例如：夸克主号、百度备用号" /></Form.Item>
             <Form.Item label="设为默认" name="isDefault" valuePropName="checked"><Switch /></Form.Item>
-            <Button htmlType="submit" type="primary">保存账号</Button>
+            <Button htmlType="submit" loading={busy === "create"} type="primary">保存账号</Button>
           </Form>,
         },
       ]} />
@@ -246,6 +260,7 @@ export function StorageAccounts() {
         open={Boolean(renameTarget)}
         onCancel={() => setRenameTarget(null)}
         onOk={submitRename}
+        confirmLoading={busy === "rename"}
         okText="保存"
         cancelText="取消"
       >

@@ -10,7 +10,7 @@ export function Login({ onLogin }: { onLogin: () => void }) {
         <div className="login-art">
           <span>WDBZK</span>
           <h1>壁纸内容运营台</h1>
-          <p>上传、识别、审核、同步与频道发布，从这里收束。</p>
+          <p>管理壁纸、网盘同步和频道发布。</p>
         </div>
         <Form layout="vertical" onFinish={async (values) => {
           setLoading(true);
@@ -28,10 +28,10 @@ export function Login({ onLogin }: { onLogin: () => void }) {
           }
         }}>
           <Form.Item label="账号" name="username" rules={[{ required: true }]}>
-            <Input size="large" autoComplete="username" />
+            <Input size="large" autoComplete="username" placeholder="请输入管理账号" />
           </Form.Item>
           <Form.Item label="密码" name="password" rules={[{ required: true }]}>
-            <Input.Password size="large" autoComplete="current-password" />
+            <Input.Password size="large" autoComplete="current-password" placeholder="请输入密码" />
           </Form.Item>
           <Button htmlType="submit" type="primary" size="large" loading={loading} block>登录</Button>
         </Form>

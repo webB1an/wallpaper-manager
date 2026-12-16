@@ -168,6 +168,7 @@ export class PublicController {
       return {
         code: 200,
         data: await this.admin.createUpload(files || [], {
+          origin: "mini_upload",
           autoProcess: true,
           autoPublish,
           batchKey: body.batchKey?.trim() || undefined,

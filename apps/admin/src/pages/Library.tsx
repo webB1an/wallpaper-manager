@@ -1,12 +1,46 @@
 import type React from "react";
-import { useEffect, useState } from "react";
-import { Alert, Button, Form, Image, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, message } from "antd";
-import { Search } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Alert, Button, Checkbox, Dropdown, Form, Image, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, message } from "antd";
+import { ChevronDown, Search } from "lucide-react";
 import { request } from "../api";
 import { aiReviewText, copyText, getChannelPublishIssue, orientationText, providerText, splitTags, statusText, storageFilterText, typeText } from "../format";
 import { Header, StatusTag } from "../ui";
 import { AiReviewCell, StorageLinkEditor } from "./Uploader";
 import type { ChannelAccount, LibraryPreset, StorageAccount, StorageSelectionForm, Wallpaper } from "../types";
+import "../stack-table.css";
+import "./Library.css";
+
+function useAccountOptions<T>(path: string) {
+  const pending = useRef<AbortController | null>(null);
+  const [accounts, setAccounts] = useState<T[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const cancel = () => pending.current?.abort();
+  useEffect(() => cancel, []);
+
+  const load = async (onReady?: (items: T[]) => void) => {
+    cancel();
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
+    setAccounts([]);
+    setError("");
+    setLoading(true);
+    try {
+      const items = await request<T[]>(path, { signal });
+      if (signal.aborted) return;
+      setAccounts(items);
+      onReady?.(items);
+    } catch (error) {
+      if (!signal.aborted) setError(error instanceof Error ? error.message : "账号读取失败");
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  };
+
+  return { accounts, loading, error, load, cancel };
+}
 
 export function Library({ preset }: { preset?: LibraryPreset | null }) {
   const [data, setData] = useState<{ list: Wallpaper[]; total: number }>({ list: [], total: 0 });
@@ -26,35 +60,81 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
   const [processForm] = Form.useForm<StorageSelectionForm>();
   const [publishForm] = Form.useForm<{ accountId?: string; manualReviewConfirmed?: boolean }>();
   const [publishTargetIds, setPublishTargetIds] = useState<React.Key[]>([]);
-  const [channelAccounts, setChannelAccounts] = useState<ChannelAccount[]>([]);
-  const [storageAccounts, setStorageAccounts] = useState<StorageAccount[]>([]);
+  const channels = useAccountOptions<ChannelAccount>("/api/admin/channels");
+  const storage = useAccountOptions<StorageAccount>("/api/admin/storage-accounts");
   const [processTargetIds, setProcessTargetIds] = useState<React.Key[]>([]);
-  const [processModalOpen, setProcessModalOpen] = useState(false);
   const [processLoading, setProcessLoading] = useState(false);
-  const [storageLoading, setStorageLoading] = useState(false);
-  const [channelLoading, setChannelLoading] = useState(false);
   const [publishing, setPublishing] = useState(false);
 
-  const load = async (nextPage = page, nextStatus = status, nextType = typeFilter, nextAiReview = aiReview, nextStorageFilter = storageFilter) => {
+  const [loadError, setLoadError] = useState("");
+  const listRequest = useRef<AbortController | null>(null);
+  const query = useRef(new URLSearchParams());
+
+  const closeProcess = () => {
+    storage.cancel();
+    setProcessTargetIds([]);
+    processForm.resetFields();
+  };
+
+  const closePublish = () => {
+    channels.cancel();
+    setPublishTargetIds([]);
+    publishForm.resetFields();
+  };
+
+  const clearTargets = () => {
+    setSelectedRowKeys([]);
+    setEditing(null);
+    setBulkEditing(false);
+    if (bulkEditing) bulkForm.resetFields();
+    if (processTargetIds.length) closeProcess();
+    if (publishTargetIds.length) closePublish();
+  };
+
+  // 异步操作完成时刷新最新的已提交查询，不沿用操作开始时的筛选条件。
+  const load = async () => {
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
+    const { signal } = controller;
     setLoading(true);
+    setLoadError("");
     try {
-      const query = new URLSearchParams({
-        page: String(nextPage),
-        pageSize: String(pageSize),
-        keyword,
-        status: nextStatus,
-        type: nextType,
-        aiReview: nextAiReview,
-        storage: nextStorageFilter,
-      });
-      setData(await request<{ list: Wallpaper[]; total: number }>(`/api/admin/wallpapers?${query.toString()}`));
-      setPage(nextPage);
+      const result = await request<{ list: Wallpaper[]; total: number }>(`/api/admin/wallpapers?${query.current}`, { signal });
+      if (signal.aborted) return;
+      setData(result);
+      // 上下架等操作会使资源离开当前筛选结果，后续批量操作只保留本页可见项。
+      const visibleIds = new Set(result.list.map((row) => row.id));
+      setSelectedRowKeys((keys) => keys.filter((key) => visibleIds.has(String(key))));
+    } catch (error) {
+      if (signal.aborted) return;
+      setData({ list: [], total: 0 });
+      clearTargets();
+      setLoadError(error instanceof Error ? error.message : "资源库加载失败");
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
+
+  const search = (nextPage: number, nextStatus = status, nextType = typeFilter, nextAiReview = aiReview, nextStorageFilter = storageFilter) => {
+    query.current = new URLSearchParams({
+      page: String(nextPage),
+      pageSize: String(pageSize),
+      keyword,
+      status: nextStatus,
+      type: nextType,
+      aiReview: nextAiReview,
+      storage: nextStorageFilter,
+    });
+    clearTargets();
+    setPage(nextPage);
+    setData({ list: [], total: 0 });
+    void load();
+  };
+
   useEffect(() => {
-    if (!preset) void load();
+    if (!preset) search(1);
+    return () => listRequest.current?.abort();
   }, []);
 
   useEffect(() => {
@@ -67,32 +147,22 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
     setTypeFilter(nextType);
     setAiReview(nextAiReview);
     setStorageFilter(nextStorageFilter);
-    setSelectedRowKeys([]);
-    void load(1, nextStatus, nextType, nextAiReview, nextStorageFilter);
+    search(1, nextStatus, nextType, nextAiReview, nextStorageFilter);
   }, [preset?.nonce]);
 
-  const reloadFromFirstPage = () => {
-    setSelectedRowKeys([]);
-    void load(1);
-  };
+  const reloadFromFirstPage = () => search(1);
 
-  const openProcess = async (ids: React.Key[]) => {
+  const openProcess = (ids: React.Key[]) => {
     if (!ids.length) {
       message.warning("先选择资源");
       return;
     }
     setProcessTargetIds(ids);
     processForm.resetFields();
-    setProcessModalOpen(true);
-    setStorageLoading(true);
-    try {
-      setStorageAccounts(await request<StorageAccount[]>("/api/admin/storage-accounts"));
-    } finally {
-      setStorageLoading(false);
-    }
+    void storage.load();
   };
 
-  const openChannelPublish = async (ids: React.Key[]) => {
+  const openChannelPublish = (ids: React.Key[]) => {
     if (!ids.length) {
       message.warning("先选择资源");
       return;
@@ -103,15 +173,11 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
       return;
     }
     setPublishTargetIds(ids);
-    setChannelLoading(true);
-    try {
-      const accounts = await request<ChannelAccount[]>("/api/admin/channels");
-      setChannelAccounts(accounts);
+    publishForm.resetFields();
+    void channels.load((accounts) => {
       const preferred = accounts.find((item) => item.isDefault) || accounts[0];
       publishForm.setFieldsValue({ accountId: preferred?.id });
-    } finally {
-      setChannelLoading(false);
-    }
+    });
   };
 
   const clearFilters = () => {
@@ -119,25 +185,83 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
     setTypeFilter("");
     setAiReview("");
     setStorageFilter("");
-    setSelectedRowKeys([]);
-    void load(1, "", "", "", "");
+    search(1, "", "", "", "");
   };
   const activeFilters = [
-    status ? { key: "status", label: "状态", value: statusText(status), clear: () => { setStatus(""); setSelectedRowKeys([]); void load(1, "", typeFilter, aiReview, storageFilter); } } : undefined,
-    typeFilter ? { key: "type", label: "类型", value: typeText(typeFilter), clear: () => { setTypeFilter(""); setSelectedRowKeys([]); void load(1, status, "", aiReview, storageFilter); } } : undefined,
-    aiReview ? { key: "aiReview", label: "AI审核", value: aiReviewText(aiReview), clear: () => { setAiReview(""); setSelectedRowKeys([]); void load(1, status, typeFilter, "", storageFilter); } } : undefined,
-    storageFilter ? { key: "storage", label: "网盘", value: storageFilterText(storageFilter), clear: () => { setStorageFilter(""); setSelectedRowKeys([]); void load(1, status, typeFilter, aiReview, ""); } } : undefined,
+    status ? { key: "status", label: "状态", value: statusText(status), clear: () => { setStatus(""); search(1, "", typeFilter, aiReview, storageFilter); } } : undefined,
+    typeFilter ? { key: "type", label: "类型", value: typeText(typeFilter), clear: () => { setTypeFilter(""); search(1, status, "", aiReview, storageFilter); } } : undefined,
+    aiReview ? { key: "aiReview", label: "AI审核", value: aiReviewText(aiReview), clear: () => { setAiReview(""); search(1, status, typeFilter, "", storageFilter); } } : undefined,
+    storageFilter ? { key: "storage", label: "网盘", value: storageFilterText(storageFilter), clear: () => { setStorageFilter(""); search(1, status, typeFilter, aiReview, ""); } } : undefined,
   ].filter(Boolean) as Array<{ key: string; label: string; value: string; clear: () => void }>;
   const publishIdSet = new Set(publishTargetIds.map(String));
   const publishSelected = data.list.filter((row) => publishIdSet.has(row.id));
   const publishLiveCount = publishSelected.filter((row) => row.type === "live" || row.mimeType?.startsWith("video/")).length;
   const publishStaticCount = publishSelected.length - publishLiveCount;
   const publishIssue = getChannelPublishIssue(publishTargetIds, data.list);
+  const canPublish = !loading && !channels.loading && !channels.error && channels.accounts.length > 0 && !publishIssue
+    && publishSelected.length === publishTargetIds.length;
+  const canProcess = !loading && !storage.loading && !storage.error
+    && processTargetIds.every((id) => data.list.some((row) => row.id === id));
+
+  const backfillOrientation = async () => {
+    message.loading({ content: "正在回填方向...", key: "backfillOrientation" });
+    try {
+      const result = await request<{ total: number; updated: number; skipped: number }>("/api/admin/wallpapers/backfill-orientation", { method: "POST" });
+      message.success({ content: `回填完成：更新 ${result.updated}，跳过 ${result.skipped}`, key: "backfillOrientation" });
+      await load();
+    } catch (error) {
+      message.error({ content: error instanceof Error ? error.message : "回填失败", key: "backfillOrientation" });
+    }
+  };
+
+  const cleanupOriginals = async () => {
+    message.loading({ content: "正在清理本地原图...", key: "cleanupOriginals" });
+    try {
+      const result = await request<{ checked: number; removed: number }>("/api/admin/wallpapers/cleanup-originals", { method: "POST" });
+      message.success({ content: `清理完成：检查 ${result.checked}，删除原图 ${result.removed}`, key: "cleanupOriginals" });
+      await load();
+    } catch (error) {
+      message.error({ content: error instanceof Error ? error.message : "清理失败", key: "cleanupOriginals" });
+    }
+  };
+
+  const deleteSelected = () => {
+    const ids = [...selectedRowKeys];
+    Modal.confirm({
+      title: `永久删除选中的 ${ids.length} 张壁纸？`,
+      content: "将删除资源记录、缩略图和服务器图片文件，关联文章不再显示这些图片。网盘文件保留，此操作不可恢复。",
+      okText: "确认批量删除", cancelText: "取消", okButtonProps: { danger: true },
+      onOk: async () => {
+        try {
+          const result = await request<{ deleted: string[]; failed: Array<{ id: string; message: string }> }>("/api/admin/wallpapers/bulk/delete", { method: "POST", body: JSON.stringify({ ids }) });
+          setSelectedRowKeys(result.failed.map((item) => item.id));
+          await load();
+          if (result.failed.length) Modal.warning({ title: `已删除 ${result.deleted.length} 张，${result.failed.length} 张未删除`, content: <div>{result.failed.map((item) => <p key={item.id}>{item.id}：{item.message}</p>)}</div> });
+          else message.success(`已删除 ${result.deleted.length} 张壁纸及对应图片文件`);
+        } catch (error) { message.error(error instanceof Error ? error.message : "批量删除失败，请刷新核对后重试"); throw error; }
+      },
+    });
+  };
+
+  const allSelected = data.list.length > 0 && data.list.every((row) => selectedRowKeys.includes(row.id));
+  const batchActions = [
+    { key: "process", label: "批量处理", onClick: () => openProcess(selectedRowKeys) },
+    { key: "edit", label: "批量编辑", onClick: () => setBulkEditing(true) },
+    { key: "channel", label: "发到频道", onClick: () => openChannelPublish(selectedRowKeys) },
+    { key: "publish", label: "批量上架", onClick: () => confirmManualListing(() => bulkPatch(selectedRowKeys, { status: "published", manualReviewConfirmed: true }, load)) },
+    { key: "archive", label: "批量下架", danger: true, onClick: () => bulkPatch(selectedRowKeys, { status: "archived" }, load) },
+    { key: "enable", label: "批量启用网盘链接", onClick: () => bulkStorageLinks(selectedRowKeys, true, load) },
+    { key: "disable", label: "批量停用网盘链接", danger: true, onClick: () => bulkStorageLinks(selectedRowKeys, false, load) },
+    ...(storageFilter === "unpublished_active_short" ? [
+      { key: "short", label: "停用遗留短链", danger: true, onClick: () => deactivateUnpublishedLinks(selectedRowKeys, load) },
+    ] : []),
+    { key: "delete", label: "批量删除", danger: true, onClick: deleteSelected },
+  ];
 
   return (
-    <section>
+    <section className="library-page">
       <Header title="资源库" subtitle="审核、编辑、排序、上下架与查看网盘同步状态。" />
-      <Space className="toolbar">
+      <div className="library-filters">
         <Input prefix={<Search size={16} />} placeholder="搜索标题" value={keyword} onChange={(event) => setKeyword(event.target.value)} onPressEnter={reloadFromFirstPage} />
         <Select
           allowClear
@@ -146,11 +270,9 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
           onChange={(value) => {
             const nextStatus = value || "";
             setStatus(nextStatus);
-            setSelectedRowKeys([]);
-            void load(1, nextStatus);
+            search(1, nextStatus);
           }}
           options={["draft", "processing", "pending_review", "published", "rejected", "archived"].map((value) => ({ value, label: statusText(value) }))}
-          style={{ width: 170 }}
         />
         <Select
           allowClear
@@ -159,11 +281,9 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
           onChange={(value) => {
             const nextType = value || "";
             setTypeFilter(nextType);
-            setSelectedRowKeys([]);
-            void load(1, status, nextType);
+            search(1, status, nextType);
           }}
           options={["static", "live"].map((value) => ({ value, label: typeText(value) }))}
-          style={{ width: 150 }}
         />
         <Select
           allowClear
@@ -172,15 +292,13 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
           onChange={(value) => {
             const nextAiReview = value || "";
             setAiReview(nextAiReview);
-            setSelectedRowKeys([]);
-            void load(1, status, typeFilter, nextAiReview, storageFilter);
+            search(1, status, typeFilter, nextAiReview, storageFilter);
           }}
           options={[
             { value: "unreviewed", label: "未识别" },
             { value: "safe", label: "通过" },
             { value: "blocked", label: "已拦截" },
           ]}
-          style={{ width: 150 }}
         />
         <Select
           allowClear
@@ -189,8 +307,7 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
           onChange={(value) => {
             const nextStorageFilter = value || "";
             setStorageFilter(nextStorageFilter);
-            setSelectedRowKeys([]);
-            void load(1, status, typeFilter, aiReview, nextStorageFilter);
+            search(1, status, typeFilter, aiReview, nextStorageFilter);
           }}
           options={[
             { value: "has_quark", label: "有夸克" },
@@ -201,63 +318,9 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
             { value: "missing_short", label: "缺短链" },
             { value: "unpublished_active_short", label: "下架活跃短链" },
           ]}
-          style={{ width: 160 }}
         />
-        <Button onClick={reloadFromFirstPage}>搜索</Button>
-        <Button type="primary" onClick={() => openProcess(selectedRowKeys)}>批量处理</Button>
-        <Button onClick={() => {
-          if (!selectedRowKeys.length) {
-            message.warning("先选择资源");
-            return;
-          }
-          setBulkEditing(true);
-        }}>批量编辑</Button>
-        <Button onClick={async () => {
-          message.loading({ content: "正在回填方向...", key: "backfillOrientation" });
-          try {
-            const result = await request<{ total: number; updated: number; skipped: number }>("/api/admin/wallpapers/backfill-orientation", { method: "POST" });
-            message.success({ content: `回填完成：更新 ${result.updated}，跳过 ${result.skipped}`, key: "backfillOrientation" });
-            await load();
-          } catch (error) {
-            message.error({ content: error instanceof Error ? error.message : "回填失败", key: "backfillOrientation" });
-          }
-        }}>回填方向</Button>
-        <Button onClick={async () => {
-          message.loading({ content: "正在清理本地原图...", key: "cleanupOriginals" });
-          try {
-            const result = await request<{ checked: number; removed: number }>("/api/admin/wallpapers/cleanup-originals", { method: "POST" });
-            message.success({ content: `清理完成：检查 ${result.checked}，删除原图 ${result.removed}`, key: "cleanupOriginals" });
-            await load();
-          } catch (error) {
-            message.error({ content: error instanceof Error ? error.message : "清理失败", key: "cleanupOriginals" });
-          }
-        }}>清理原图</Button>
-        <Button onClick={() => confirmManualListing(() => bulkPatch(selectedRowKeys, { status: "published", manualReviewConfirmed: true }, load))}>批量上架</Button>
-        <Button danger onClick={() => bulkPatch(selectedRowKeys, { status: "archived" }, load)}>批量下架</Button>
-        <Button disabled={!selectedRowKeys.length} onClick={() => bulkStorageLinks(selectedRowKeys, true, load)}>批量启用网盘链接</Button>
-        <Button danger disabled={!selectedRowKeys.length} onClick={() => bulkStorageLinks(selectedRowKeys, false, load)}>批量停用网盘链接</Button>
-        <Button danger disabled={!selectedRowKeys.length} onClick={() => {
-          const ids = [...selectedRowKeys];
-          Modal.confirm({
-            title: `永久删除选中的 ${ids.length} 张壁纸？`,
-            content: "将删除资源记录、缩略图和服务器图片文件，关联文章不再显示这些图片。网盘文件保留，此操作不可恢复。",
-            okText: "确认批量删除", cancelText: "取消", okButtonProps: { danger: true },
-            onOk: async () => {
-              try {
-                const result = await request<{ deleted: string[]; failed: Array<{ id: string; message: string }> }>("/api/admin/wallpapers/bulk/delete", { method: "POST", body: JSON.stringify({ ids }) });
-                setSelectedRowKeys(result.failed.map((item) => item.id));
-                await load();
-                if (result.failed.length) Modal.warning({ title: `已删除 ${result.deleted.length} 张，${result.failed.length} 张未删除`, content: <div>{result.failed.map((item) => <p key={item.id}>{item.id}：{item.message}</p>)}</div> });
-                else message.success(`已删除 ${result.deleted.length} 张壁纸及对应图片文件`);
-              } catch (error) { message.error(error instanceof Error ? error.message : "批量删除失败，请刷新核对后重试"); throw error; }
-            },
-          });
-        }}>批量删除</Button>
-        {storageFilter === "unpublished_active_short" ? (
-          <Button danger ghost onClick={() => deactivateUnpublishedLinks(selectedRowKeys, load)}>停用遗留短链</Button>
-        ) : null}
-        <Button type="primary" ghost onClick={() => openChannelPublish(selectedRowKeys)}>发到频道</Button>
-      </Space>
+        <Button className="library-search" onClick={reloadFromFirstPage}>搜索</Button>
+      </div>
       {activeFilters.length ? (
         <div className="active-filters">
           <span>当前筛选</span>
@@ -278,52 +341,113 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
           </Space>
         </div>
       ) : null}
+      {loadError && <Alert className="page-alert" type="error" showIcon message={`资源库加载失败：${loadError}`} action={<Button size="small" onClick={() => void load()}>重试</Button>} />}
+      <div className="library-batchbar">
+        <Checkbox
+          className="library-select-all"
+          disabled={loading || !data.list.length}
+          checked={allSelected}
+          indeterminate={!!selectedRowKeys.length && !allSelected}
+          onChange={(event) => setSelectedRowKeys(event.target.checked ? data.list.map((row) => row.id) : [])}
+        >全选本页</Checkbox>
+        <span aria-live="polite">已选 {selectedRowKeys.length}</span>
+        <div className="library-batch-buttons">
+          {batchActions.map(({ key, label, danger, onClick }) => (
+            <Button
+              key={key}
+              disabled={loading || !selectedRowKeys.length}
+              type={key === "process" || key === "channel" ? "primary" : "default"}
+              ghost={key === "channel"}
+              danger={danger}
+              onClick={onClick}
+            >{label}</Button>
+          ))}
+        </div>
+        <Dropdown
+          trigger={["click"]}
+          disabled={loading || !selectedRowKeys.length}
+          menu={{ items: batchActions, className: "library-batch-menu" }}
+        >
+          <Button className="library-batch-toggle" type="primary">批量操作<ChevronDown size={14} /></Button>
+        </Dropdown>
+        <Dropdown
+          trigger={["click"]}
+          disabled={loading}
+          menu={{ items: [
+            { key: "backfill", label: "回填方向", onClick: backfillOrientation },
+            { key: "cleanup", label: "清理原图", danger: true, onClick: () => Modal.confirm({
+              title: "清理全库符合条件的本地原图？",
+              content: "此操作不受当前筛选或勾选范围限制。符合清理条件的本地原图将被删除，网盘文件保留。",
+              okText: "确认清理", cancelText: "取消", okButtonProps: { danger: true }, onOk: cleanupOriginals,
+            }) },
+          ] }}
+        >
+          <Button title="全库维护">维护<ChevronDown size={14} /></Button>
+        </Dropdown>
+      </div>
+      <div inert={loading}>
       <Table
+        className="stack-table library-table"
+        tableLayout="fixed"
         rowKey="id"
         loading={loading}
         dataSource={data.list}
-        rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
+        rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys, getCheckboxProps: (row) => ({ "aria-label": `选择${row.title}` }) }}
         pagination={{ total: data.total, pageSize, current: page, showSizeChanger: false }}
         onChange={(pagination) => {
           const nextPage = Number(pagination.current || 1);
-          setSelectedRowKeys([]);
-          void load(nextPage);
+          search(nextPage);
         }}
         columns={[
         {
           title: "封面",
-          width: 112,
-          render: (_, row) => row.coverUrl ? <Image className="cover-thumb" src={row.coverUrl} preview={{ mask: "点击预览" }} /> : <div className="cover-empty" />,
+          className: "library-cover",
+          width: 102,
+          render: (_, row) => row.coverUrl ? <Image alt={row.title} className="cover-thumb" src={row.coverUrl} preview={{ mask: "点击预览" }} /> : <div className="cover-empty" />,
         },
-        { title: "标题", dataIndex: "title", render: (text, row) => <div><strong>{text}</strong><small>{row.originalName}</small></div> },
-        { title: "类型", dataIndex: "type", render: (type) => <Tag>{typeText(type)}</Tag> },
-        { title: "方向", dataIndex: "orientation", render: (orientation) => <Tag>{orientationText(orientation)}</Tag> },
-        { title: "状态", dataIndex: "status", render: (status) => <StatusTag status={status} /> },
-        { title: "AI审核", width: 170, render: (_, row) => <AiReviewCell wallpaper={row} /> },
-        { title: "标签", render: (_, row) => row.tags?.map((item) => <Tag key={item.tag.name}>{item.tag.name}</Tag>) },
+        {
+          title: "标题",
+          className: "library-title",
+          dataIndex: "title",
+          render: (text, row) => (
+            <div>
+              <strong>{text}</strong>
+              <small title={row.originalName}>{row.originalName}</small>
+              {row.tags?.length ? <div className="library-tags">{row.tags.map((item) => <Tag key={item.tag.name}>{item.tag.name}</Tag>)}</div> : null}
+            </div>
+          ),
+        },
+        { title: "状态", className: "library-status", width: 72, dataIndex: "status", render: (status) => <StatusTag status={status} /> },
+        {
+          title: "类型 / 方向",
+          className: "library-kind",
+          width: 94,
+          dataIndex: "orientation",
+          render: (orientation, row) => <div className="library-tags"><Tag>{typeText(row.type)}</Tag><Tag>{orientationText(orientation)}</Tag></div>,
+        },
+        { title: "AI审核", className: "library-review", width: "14%", render: (_, row) => <AiReviewCell wallpaper={row} /> },
         {
           title: "网盘",
+          width: "14%",
+          className: "library-storage",
           render: (_, row) => (
-            <Space direction="vertical" size={2}>
-              <Space wrap>
-                {row.storageLinks?.map((item) => (
-                  <Tag key={item.id} color={!item.isActive ? "default" : item.provider === "quark" ? "green" : "blue"}>
-                    {item.provider}{item.isPrimary ? " 主" : ""}{item.isActive ? "" : " 停"}
-                  </Tag>
-                ))}
-              </Space>
-              <Space wrap>
-                {row.shortLinks?.map((item) => (
-                  <Button key={item.id} size="small" type="link" onClick={() => copyText(item.url)}>复制{providerText(item.provider)}短链</Button>
-                ))}
-              </Space>
-            </Space>
+            <div className="library-tags">
+              {row.storageLinks?.map((item) => (
+                <Tag key={item.id} color={!item.isActive ? "default" : item.provider === "quark" ? "green" : "blue"}>
+                  {item.provider}{item.isPrimary ? " 主" : ""}{item.isActive ? "" : " 停"}
+                </Tag>
+              ))}
+              {row.shortLinks?.map((item) => (
+                <Button key={item.id} size="small" type="link" onClick={() => copyText(item.url)}>复制{providerText(item.provider)}短链</Button>
+              ))}
+            </div>
           ),
         },
         {
           title: "操作",
-          fixed: "right",
-          render: (_, row) => <Space>
+          className: "library-actions",
+          width: "24%",
+          render: (_, row) => <div>
             <Button size="small" onClick={() => {
               setEditing(row);
               form.setFieldsValue({
@@ -339,16 +463,17 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
             <Button size="small" onClick={() => openChannelPublish([row.id])}>发频道</Button>
             <Button size="small" onClick={() => confirmManualListing(() => patch(row.id, { status: "published", manualReviewConfirmed: true }, load))}>上架</Button>
             <Button size="small" danger onClick={() => patch(row.id, { status: "archived" }, load)}>下架</Button>
-            <Popconfirm title="永久删除这张壁纸？" description="删除资源记录、缩略图和服务器图片文件，关联文章将不再显示此图。网盘文件保留。不可恢复。" okText="确认删除" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={async () => {
+            <Popconfirm styles={{ root: { maxWidth: "min(360px, 88vw)" } }} title="永久删除这张壁纸？" description="删除资源记录、缩略图和服务器图片文件，关联文章将不再显示此图。网盘文件保留。不可恢复。" okText="确认删除" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={async () => {
               try {
                 await request(`/api/admin/wallpapers/${row.id}`, { method: "DELETE" });
                 setSelectedRowKeys((keys) => keys.filter((key) => key !== row.id));
                 message.success("壁纸和对应图片文件已删除"); await load();
               } catch (error) { message.error(error instanceof Error ? error.message : "删除失败，请重试"); }
             }}><Button size="small" danger>删除</Button></Popconfirm>
-          </Space>,
+          </div>,
         },
       ]} />
+      </div>
       <Modal
         title="编辑壁纸"
         width={760}
@@ -373,7 +498,7 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
         }}
       >
         <Form form={form} layout="vertical">
-          <Form.Item label="标题" name="title" rules={[{ required: true }]}><Input /></Form.Item>
+          <Form.Item label="标题" extra={editing?.originalName} name="title" rules={[{ required: true }]}><Input /></Form.Item>
           <Form.Item label="类型" name="type"><Select options={["static", "live"].map((value) => ({ value, label: typeText(value) }))} /></Form.Item>
           <Form.Item label="状态" name="status"><Select options={["draft", "processing", "pending_review", "published", "rejected", "archived"].map((value) => ({ value, label: statusText(value) }))} /></Form.Item>
           <Form.Item label="排序" name="sortOrder"><Input type="number" /></Form.Item>
@@ -427,21 +552,17 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
       </Modal>
       <Modal
         title="批量处理"
-        open={processModalOpen}
+        open={processTargetIds.length > 0}
         confirmLoading={processLoading}
-        onCancel={() => {
-          setProcessModalOpen(false);
-          setProcessTargetIds([]);
-          processForm.resetFields();
-        }}
+        okButtonProps={{ disabled: !canProcess }}
+        onCancel={() => { if (!processLoading) closeProcess(); }}
         onOk={async () => {
+          if (!canProcess || processLoading) return;
           const values = await processForm.validateFields();
           setProcessLoading(true);
           try {
             await processBatch(processTargetIds, values, load);
-            setProcessModalOpen(false);
-            setProcessTargetIds([]);
-            processForm.resetFields();
+            closeProcess();
           } finally {
             setProcessLoading(false);
           }
@@ -453,16 +574,17 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
           showIcon
           message="可以为本次补处理临时指定网盘账号；留空时使用对应网盘的默认账号。"
         />
-        <Form form={processForm} layout="vertical">
+        {storage.error && <Alert className="modal-alert" type="error" showIcon message={`网盘账号读取失败，请关闭后重试：${storage.error}`} />}
+        <Form form={processForm} layout="vertical" disabled={!canProcess || processLoading}>
           <Form.Item label="已选择资源">
             <Tag color="gold">{processTargetIds.length} 个</Tag>
           </Form.Item>
           <Form.Item label="本次夸克同步账号" name="quarkAccountId">
             <Select
               allowClear
-              loading={storageLoading}
+              loading={storage.loading}
               placeholder="使用默认夸克账号"
-              options={storageAccounts
+              options={storage.accounts
                 .filter((account) => account.provider === "quark")
                 .map((account) => ({
                   value: account.id,
@@ -473,9 +595,9 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
           <Form.Item label="本次百度同步账号" name="baiduAccountId">
             <Select
               allowClear
-              loading={storageLoading}
+              loading={storage.loading}
               placeholder="使用默认百度账号"
-              options={storageAccounts
+              options={storage.accounts
                 .filter((account) => account.provider === "baidu")
                 .map((account) => ({
                   value: account.id,
@@ -489,12 +611,10 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
         title="发到腾讯频道"
         open={publishTargetIds.length > 0}
         confirmLoading={publishing}
-        okButtonProps={{ disabled: !channelAccounts.length || Boolean(publishIssue) }}
-        onCancel={() => {
-          setPublishTargetIds([]);
-          publishForm.resetFields();
-        }}
+        okButtonProps={{ disabled: !canPublish }}
+        onCancel={() => { if (!publishing) closePublish(); }}
         onOk={async () => {
+          if (!canPublish || publishing) return;
           const values = await publishForm.validateFields();
           setPublishing(true);
           try {
@@ -503,8 +623,7 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
               body: JSON.stringify({ ids: publishTargetIds, accountId: values.accountId, manualReviewConfirmed: values.manualReviewConfirmed === true }),
             });
             message.success("频道发布完成");
-            setPublishTargetIds([]);
-            publishForm.resetFields();
+            closePublish();
           } finally {
             setPublishing(false);
           }
@@ -525,12 +644,13 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
           </div>
           <div>
             <span>频道账号</span>
-            <strong>{channelLoading ? "读取中" : channelAccounts.length ? `${channelAccounts.length} 个` : "未配置"}</strong>
+            <strong>{channels.loading ? "读取中" : channels.error ? "读取失败" : channels.accounts.length ? `${channels.accounts.length} 个` : "未配置"}</strong>
           </div>
         </div>
         {publishIssue ? <Alert className="modal-alert" type="warning" showIcon message={publishIssue} /> : null}
-        {!channelLoading && !channelAccounts.length ? <Alert className="modal-alert" type="warning" showIcon message="还没有配置频道账号，请先在频道配置中新增账号。" /> : null}
-        <Form form={publishForm} layout="vertical">
+        {channels.error && <Alert className="modal-alert" type="error" showIcon message={`频道账号读取失败，请关闭后重试：${channels.error}`} />}
+        {!channels.loading && !channels.error && !channels.accounts.length ? <Alert className="modal-alert" type="warning" showIcon message="还没有配置频道账号，请先在频道配置中新增账号。" /> : null}
+        <Form form={publishForm} layout="vertical" disabled={!canPublish || publishing}>
           <Alert type="warning" showIcon message="AI 未通过或未审核的资源，须人工检查内容后开启下方确认。仅覆盖本次审核限制，不会修改 AI 结果；网盘短链及媒体检查仍生效。" />
           <Form.Item label="我已人工审核全部所选资源，确认允许发帖" name="manualReviewConfirmed" valuePropName="checked">
             <Switch />
@@ -541,9 +661,9 @@ export function Library({ preset }: { preset?: LibraryPreset | null }) {
           </Form.Item>
           <Form.Item label="频道账号" name="accountId" rules={[{ required: true, message: "请选择频道账号" }]}>
             <Select
-              loading={channelLoading}
-              placeholder={channelAccounts.length ? "选择频道账号" : "还没有配置频道账号"}
-              options={channelAccounts.map((account) => ({
+              loading={channels.loading}
+              placeholder={channels.loading ? "读取中" : channels.error || channels.accounts.length ? "选择频道账号" : "还没有配置频道账号"}
+              options={channels.accounts.map((account) => ({
                 value: account.id,
                 label: `${account.label}${account.isDefault ? " · 默认" : ""}${account.channelName ? ` · ${account.channelName}` : ""}`,
               }))}

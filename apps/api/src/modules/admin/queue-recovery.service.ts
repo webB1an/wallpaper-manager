@@ -28,6 +28,11 @@ export class QueueRecoveryService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit() {
+    // 资源库手动发帖随原 HTTP 请求执行。重启后只提示核对，绝不入队重发。
+    void this.prisma.task.updateMany({
+      where: { type: "channel_publish", status: { in: ["queued", "running"] }, createdAt: { lt: this.startedAt } },
+      data: { status: "failed", message: "服务重启，发帖结果未确认", error: "请先在腾讯频道核对是否已发出，未自动重发" },
+    }).catch(error => this.logger.warn(`手动发帖状态核对失败：${(error as Error).message}`));
     this.timer = setInterval(() => { void this.reconcile().catch((error) => this.logger.warn(`任务对账失败：${(error as Error).message}`)); }, 60_000);
     this.timer.unref();
   }

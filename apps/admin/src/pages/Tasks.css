@@ -1,0 +1,176 @@
+.task-queue {
+  container-type: inline-size;
+}
+
+.task-toolbar {
+  display: grid;
+  grid-template-columns: 130px 160px 1fr auto auto auto;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.task-toolbar .ant-select {
+  min-width: 0;
+}
+
+.task-count,
+.task-auto,
+.task-times,
+.task-actions > span {
+  color: #5f6e65;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-auto,
+.task-status,
+.task-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.task-status {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+
+.task-status .ant-tag {
+  margin: 0;
+}
+
+.task-status .ant-progress {
+  flex: 1 0 100%;
+}
+
+.task-message,
+.task-detail,
+.task-times {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.task-message {
+  white-space: pre-wrap;
+}
+
+.task-text strong {
+  color: #904116;
+}
+
+.task-source {
+  color: #66746b;
+  font-size: 13px;
+}
+
+.task-source span {
+  color: #245c42;
+  font-weight: 500;
+}
+
+.task-warning {
+  color: #945400;
+}
+
+.task-error {
+  color: #b42318;
+}
+
+.task-queue .ant-table .task-message > div {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.task-actions {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.task-actions .ant-btn-link {
+  padding-inline: 0;
+}
+
+.task-detail {
+  gap: 10px;
+}
+
+.task-detail .task-message {
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid #e2e6dd;
+}
+
+@container (max-width: 840px) {
+  .task-toolbar {
+    grid-template-columns: 1fr 1fr auto;
+  }
+
+  .task-count {
+    text-align: right;
+  }
+
+  .task-status {
+    justify-content: flex-start;
+    gap: 10px;
+  }
+
+  .task-status .ant-progress {
+    flex: 1 0 90px;
+    max-width: 140px;
+    margin-left: auto;
+  }
+
+  .task-times,
+  .task-actions {
+    display: flex;
+    flex-flow: row wrap;
+    gap: 4px 14px;
+    align-items: center;
+  }
+
+  .task-actions {
+    padding-top: 6px;
+    border-top: 1px solid #edf0e9;
+  }
+
+  .task-actions .ant-btn {
+    height: 32px;
+  }
+
+}
+
+@container (max-width: 480px) {
+  .task-toolbar {
+    grid-template-columns: 1fr auto auto;
+    gap: 10px 6px;
+  }
+
+  .task-toolbar .ant-select:nth-child(2) {
+    grid-column: 2 / 4;
+  }
+
+  .task-toolbar .ant-btn {
+    padding-inline: 8px;
+  }
+
+  .task-count {
+    grid-row: 3;
+    grid-column: 1 / -1;
+    text-align: left;
+  }
+
+  .task-auto {
+    font-size: 12px;
+  }
+}
+
+@container (max-width: 340px) {
+  .task-auto-interval {
+    display: none;
+  }
+}

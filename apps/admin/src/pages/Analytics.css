@@ -1,0 +1,91 @@
+.analytics {
+  container-type: inline-size;
+  --table-min-width: 100%;
+}
+
+.analytics .ops-panel {
+  min-height: auto;
+}
+
+.analytics .muted,
+.analytics .ops-subtitle,
+.analytics .rank-clicks,
+.analytics .trend-dates {
+  color: #607067;
+  font-size: 13px;
+}
+
+.analytics .trend-row {
+  align-items: center;
+}
+
+.analytics .trend-latest {
+  min-width: 60px;
+}
+
+.analytics .trend-latest::before {
+  content: "最新";
+  display: block;
+  color: #607067;
+  font-size: 12px;
+  font-weight: normal;
+}
+
+.analytics .trend-dates {
+  display: flex;
+  justify-content: space-between;
+  margin: 6px 70px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.analytics-boards {
+  grid-column: 1 / -1;
+}
+
+@container (min-width: 720px) {
+  .analytics .overview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .analytics .analytics-ranks {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 840px) {
+  .analytics .stack-table .ant-table-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .analytics .ant-table-cell:first-child {
+    font-weight: 600;
+  }
+
+  .analytics .ant-table-cell:nth-child(3) {
+    grid-area: 1 / 2;
+  }
+
+  .analytics .ant-table-cell:is(:nth-child(2), :nth-child(4)) {
+    grid-column: 1 / -1;
+  }
+
+  .analytics .ant-table-cell:nth-child(2)::before {
+    content: "来源　";
+    color: #607067;
+  }
+
+  .analytics .ant-table-cell:nth-child(4)::before {
+    content: "最近　";
+    color: #607067;
+  }
+}
+
+@container (max-width: 360px) {
+  .analytics .trend-bars {
+    gap: 2px;
+  }
+
+  .analytics .stat-grid .ant-statistic {
+    padding: 8px;
+  }
+}

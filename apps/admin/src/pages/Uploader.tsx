@@ -6,6 +6,7 @@ import { API, request } from "../api";
 import { copyText, providerText, sensitiveFlagText, uploadErrorMessage } from "../format";
 import { Header } from "../ui";
 import type { ChannelAccount, StorageAccount, SystemSettings, Wallpaper } from "../types";
+import "./Uploader.css";
 
 export function Uploader() {
   const [autoProcess, setAutoProcess] = useState(true);
@@ -20,13 +21,21 @@ export function Uploader() {
   const [batchUploading, setBatchUploading] = useState(false);
   const [manualTags, setManualTags] = useState<string[]>([]);
   const [manualTitle, setManualTitle] = useState("");
+  const [loadError, setLoadError] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [uploadError, setUploadError] = useState("");
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoadError(false);
     Promise.all([
-      request<SystemSettings>("/api/admin/settings"),
-      request<ChannelAccount[]>("/api/admin/channels"),
-      request<StorageAccount[]>("/api/admin/storage-accounts"),
+      request<SystemSettings>("/api/admin/settings", { signal }),
+      request<ChannelAccount[]>("/api/admin/channels", { signal }),
+      request<StorageAccount[]>("/api/admin/storage-accounts", { signal }),
     ])
       .then(([settings, accounts, storage]) => {
+        if (signal.aborted) return;
         const hasDefaultChannel = accounts.some((account) => account.isDefault);
         const preferredChannel = accounts.find((account) => account.isDefault) || accounts[0];
         setDefaultChannelReady(hasDefaultChannel);
@@ -35,20 +44,24 @@ export function Uploader() {
         setChannelAccounts(accounts);
         setChannelAccountId(preferredChannel?.id);
         setStorageAccounts(storage);
+        setReady(true);
       })
-      .catch(() => undefined);
-  }, []);
+      .catch(() => { if (!signal.aborted) setLoadError(true); });
+    return () => controller.abort();
+  }, [reload]);
   const autoPublishDisabled = !autoProcess || !channelAccounts.length;
+  const willPublish = !autoPublishDisabled && autoPublish;
+  const selectedChannel = channelAccounts.find(account => account.id === channelAccountId);
   const quarkAccounts = storageAccounts.filter((account) => account.provider === "quark");
   const baiduAccounts = storageAccounts.filter((account) => account.provider === "baidu");
   const hasAnyStorageAccount = Boolean(quarkAccounts.length || baiduAccounts.length);
-  const uploadDisabled = autoProcess && !hasAnyStorageAccount;
+  const uploadDisabled = !ready || batchUploading || (autoProcess && !hasAnyStorageAccount);
   const selectedStorageData = {
     autoProcess: String(autoProcess),
-    autoPublish: String(autoPublish),
+    autoPublish: String(willPublish),
     tags: manualTags.join(","),
     title: manualTitle.trim(),
-    ...(autoPublish && channelAccountId ? { channelAccountId } : {}),
+    ...(willPublish && channelAccountId ? { channelAccountId } : {}),
     ...(quarkAccountId ? { quarkAccountId } : {}),
     ...(baiduAccountId ? { baiduAccountId } : {}),
   };
@@ -65,12 +78,10 @@ export function Uploader() {
     beforeUpload: () => false,
     onChange({ fileList: next }) {
       setFileList(next);
-      if (next.length && next.every((item) => item.status === "done" || item.status === "error")) {
-        window.setTimeout(() => setFileList([]), 1500);
-      }
+      if (!next.some(file => file.status === "error")) setUploadError("");
     },
   };
-  const sendOneRequest = async (sendFiles: UploadFile[]) => {
+  const sendOneRequest = async (sendFiles: UploadFile[], token: string) => {
     const form = new FormData();
     for (const file of sendFiles) {
       if (file.originFileObj) form.append("files", file.originFileObj);
@@ -80,7 +91,7 @@ export function Uploader() {
     }
     const response = await fetch(`${API}/api/admin/uploads`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${localStorage.getItem("wm_token") || ""}` },
+      headers: { Authorization: `Bearer ${token}` },
       body: form,
     });
     const body = await response.json().catch(() => ({}));
@@ -89,155 +100,180 @@ export function Uploader() {
     }
     return body;
   };
-  const uploadFiles = async (files: UploadFile[]) => {
-    if (!files.length) return;
-    const ids = files.map((file) => file.uid);
-    setFileList((prev) => prev.map((item) => ids.includes(item.uid) ? { ...item, status: "uploading", percent: 0 } : item));
+  const pending = fileList.filter(file => file.originFileObj && !file.status);
+  const done = fileList.filter(file => file.status === "done").length;
+  const failed = fileList.filter(file => file.status === "error").length;
+  const startUpload = async () => {
+    if (uploadDisabled || !pending.length) return;
+    const token = localStorage.getItem("wm_token");
+    // 每个请求分别显示结果。前一组成功后，即使后续视频失败也不能提示重传整批。
+    const images = pending.filter(file => file.originFileObj?.type.startsWith("image/"));
+    const videos = pending.filter(file => !file.originFileObj?.type.startsWith("image/"));
+    const groups = [...(images.length ? [images] : []), ...videos.map(video => [video])];
     setBatchUploading(true);
-    let success = 0;
     try {
-      const imageFiles = files.filter((file) => (file.originFileObj as File | undefined)?.type?.startsWith?.("image/"));
-      const videoFiles = files.filter((file) => !imageFiles.includes(file));
-      // 静态图整批一次提交（合并发帖）
-      if (imageFiles.length) {
-        const created = (await sendOneRequest(imageFiles)).data as Array<{ id: string }> | undefined;
-        success += Array.isArray(created) ? created.length : imageFiles.length;
+      for (const group of groups) {
+        if (!token || localStorage.getItem("wm_token") !== token) {
+          message.warning("登录状态已变化，已停止提交后续文件");
+          return;
+        }
+        const ids = new Set(group.map(file => file.uid));
+        const mark = (status: UploadFile["status"], error?: unknown) =>
+          setFileList(prev => prev.map(item => ids.has(item.uid) ? { ...item, status, error } : item));
+        mark("uploading");
+        try {
+          await sendOneRequest(group, token);
+          mark("done");
+        } catch (error) {
+          mark("error", error);
+          setUploadError(error instanceof Error ? error.message : "上传请求失败");
+          return;
+        }
       }
-      // 动态壁纸逐张单独提交（各自发帖，也避免大视频挤进一个超大的请求）
-      for (const videoFile of videoFiles) {
-        await sendOneRequest([videoFile]);
-        success += 1;
-      }
-      message.success(autoProcess ? `已上传 ${success} 张并加入处理队列` : `已上传 ${success} 张为草稿`);
-      setFileList((prev) => prev.map((item) => ids.includes(item.uid) ? { ...item, status: "done", response: null } : item));
-    } catch (error) {
-      message.error(`上传失败：${error instanceof Error ? error.message : "请求失败"}`);
-      setFileList((prev) => prev.map((item) => ids.includes(item.uid) ? { ...item, status: "error", error } : item));
+      message.success(autoProcess ? `已上传 ${pending.length} 张并加入处理队列` : `已上传 ${pending.length} 张为草稿`);
     } finally {
       setBatchUploading(false);
     }
   };
-  const startUpload = () => {
-    const pending = fileList.filter((file) => file.originFileObj && file.status !== "done" && file.status !== "error" && file.status !== "uploading");
-    void uploadFiles(pending);
-  };
   return (
-    <section>
-      <Header title="批量上传" subtitle="拖拽上传静态图或动态壁纸，上传后可批量 AI 识别、同步网盘与发帖。" />
-      <div className="upload-options">
-        <span>上传后自动处理，本次上传可临时覆盖系统默认值</span>
-        <Switch
-          checked={autoProcess}
-          onChange={(checked) => {
-            setAutoProcess(checked);
-            if (!checked) setAutoPublish(false);
-          }}
-        />
-      </div>
-      <div className="upload-options upload-tags-options">
-        <span>手动标签（可选，AI 标签将追加在其后）</span>
-        <Select
-          mode="tags"
-          placeholder="输入标签后回车，多个以逗号分隔"
-          value={manualTags}
-          onChange={setManualTags}
-          tokenSeparators={[",", "，"]}
-          maxTagCount={8}
-          style={{ width: 320 }}
-          allowClear
-        />
-      </div>
-      <div className="upload-options upload-tags-options">
-        <span>手动标题（可选，填写后跳过 AI 识别，直接同步网盘/发帖/上架）</span>
-        <Input
-          placeholder="例如：春日樱花少女"
-          value={manualTitle}
-          onChange={(event) => setManualTitle(event.target.value)}
-          allowClear
-          maxLength={40}
-          style={{ width: 320 }}
-        />
-      </div>
-      <div className="upload-options">
-        <span>处理成功后自动发腾讯频道</span>
-        <Switch
-          checked={autoPublish}
-          onChange={setAutoPublish}
-          disabled={autoPublishDisabled}
-        />
-        {!channelAccounts.length ? <Tag color="gold">未配置频道账号</Tag> : !defaultChannelReady ? <Tag color="gold">未设置默认频道账号</Tag> : null}
-      </div>
-      <div className="upload-options">
-        <span>本次发帖频道账号</span>
-        <Select
-          allowClear
-          placeholder={channelAccounts.length ? "使用默认频道账号" : "未配置频道账号"}
-          value={channelAccountId}
-          onChange={setChannelAccountId}
-          disabled={!autoPublish || !channelAccounts.length}
-          options={channelAccounts.map((account) => ({
-            value: account.id,
-            label: `${account.label}${account.isDefault ? " · 默认" : ""}${account.channelName ? ` · ${account.channelName}` : ""}`,
-          }))}
-        />
-      </div>
-      <div className="upload-storage-options">
-        <div>
-          <span>本次夸克同步账号</span>
-          <Select
-            allowClear
-            placeholder={quarkAccounts.length ? "使用默认夸克账号" : "未配置夸克账号"}
-            value={quarkAccountId}
-            onChange={setQuarkAccountId}
-            disabled={!autoProcess || !quarkAccounts.length}
-            options={quarkAccounts.map((account) => ({
-              value: account.id,
-              label: `${account.label}${account.isDefault ? " · 默认" : ""}${account.accountName ? ` · ${account.accountName}` : ""}`,
-            }))}
-          />
+    <section className="upload-page">
+      <Header title="批量上传" subtitle="本次设置仅用于这批壁纸。静态图合并上传，动态壁纸逐个上传。" />
+      {loadError && <Alert type="error" title="上传配置加载失败，请重新加载后再选择文件" showIcon action={<Button onClick={() => setReload(value => value + 1)}>重新加载</Button>} />}
+      {!ready && !loadError && <div role="status">正在读取上传配置…</div>}
+      {ready && <div className="upload-workspace">
+        <fieldset className="upload-settings" disabled={batchUploading}>
+          <h2>处理与发布</h2>
+          <div className="upload-options">
+            <span>上传后自动处理</span>
+            <Switch
+              aria-label="上传后自动处理" disabled={batchUploading}
+              checked={autoProcess}
+              onChange={(checked) => {
+                setAutoProcess(checked);
+                if (!checked) setAutoPublish(false);
+              }}
+            />
+          </div>
+          <div className="upload-options upload-tags-options">
+            <span>手动标签（可选，AI 标签将追加在其后）</span>
+            <Select
+              disabled={batchUploading}
+              mode="tags"
+              placeholder="输入标签后回车，多个以逗号分隔"
+              value={manualTags}
+              onChange={setManualTags}
+              tokenSeparators={[",", "，"]}
+              maxTagCount={8}
+              style={{ width: 320 }}
+              allowClear
+            />
+          </div>
+          <div className="upload-options upload-tags-options">
+            <span>手动标题（可选，填写后跳过 AI 识别）</span>
+            <Input
+              placeholder="例如：春日樱花少女"
+              disabled={batchUploading}
+              value={manualTitle}
+              onChange={(event) => setManualTitle(event.target.value)}
+              allowClear
+              maxLength={40}
+              style={{ width: 320 }}
+            />
+          </div>
+          <div className="upload-options">
+            <span>处理成功后自动发腾讯频道</span>
+            <Switch
+              aria-label="处理成功后自动发腾讯频道"
+              checked={willPublish}
+              onChange={setAutoPublish}
+              disabled={batchUploading || autoPublishDisabled}
+            />
+            {!channelAccounts.length ? <Tag color="gold">未配置频道账号</Tag> : !defaultChannelReady ? <Tag color="gold">未设置默认频道账号</Tag> : null}
+          </div>
+          <div className="upload-options">
+            <span>本次发帖频道账号</span>
+            <Select
+              allowClear
+              placeholder={channelAccounts.length ? "使用默认频道账号" : "未配置频道账号"}
+              value={channelAccountId}
+              onChange={setChannelAccountId}
+              disabled={batchUploading || !willPublish}
+              options={channelAccounts.map((account) => ({
+                value: account.id,
+                label: `${account.label}${account.isDefault ? " · 默认" : ""}${account.channelName ? ` · ${account.channelName}` : ""}`,
+              }))}
+            />
+          </div>
+          <div className="upload-storage-options">
+            <div>
+              <span>本次夸克同步账号</span>
+              <Select
+                allowClear
+                placeholder={quarkAccounts.length ? "使用默认夸克账号" : "未配置夸克账号"}
+                value={quarkAccountId}
+                onChange={setQuarkAccountId}
+                disabled={batchUploading || !autoProcess || !quarkAccounts.length}
+                options={quarkAccounts.map((account) => ({
+                  value: account.id,
+                  label: `${account.label}${account.isDefault ? " · 默认" : ""}${account.accountName ? ` · ${account.accountName}` : ""}`,
+                }))}
+              />
+            </div>
+            <div>
+              <span>本次百度同步账号</span>
+              <Select
+                allowClear
+                placeholder={baiduAccounts.length ? "使用默认百度账号" : "未配置百度账号"}
+                value={baiduAccountId}
+                onChange={setBaiduAccountId}
+                disabled={batchUploading || !autoProcess || !baiduAccounts.length}
+                options={baiduAccounts.map((account) => ({
+                  value: account.id,
+                  label: `${account.label}${account.isDefault ? " · 默认" : ""}${account.accountName ? ` · ${account.accountName}` : ""}`,
+                }))}
+              />
+            </div>
+          </div>
+          {autoProcess && (!quarkAccounts.length || !baiduAccounts.length) ? (
+            <Alert
+              className="page-alert"
+              type={hasAnyStorageAccount ? "warning" : "error"}
+              showIcon
+              title={hasAnyStorageAccount ? "网盘默认账号未配置完整" : "未配置网盘账号"}
+              description={hasAnyStorageAccount
+                ? "上传处理会继续执行；缺少对应网盘账号时会在任务提醒里记录同步失败。请到“网盘账号”补齐授权和默认账号配置。"
+                : "自动处理至少需要一个百度或夸克账号。请先到“网盘账号”新增并授权，或关闭自动处理后先上传为草稿。"}
+            />
+          ) : null}
+        </fieldset>
+        <div className="upload-files">
+          <Upload.Dragger {...props} className="upload-dragger">
+            <UploadCloud size={42} />
+            <h2>拖拽壁纸文件到这里</h2>
+            <p>支持 JPG、PNG、WebP、GIF、AVIF、MP4、MOV、WebM。单文件默认上限 300 MB。</p>
+          </Upload.Dragger>
+          <div className="upload-plan" aria-live="polite">
+            {!autoProcess ? "本次仅保存草稿" : !hasAnyStorageAccount ? "请先配置网盘账号，或关闭自动处理后保存草稿"
+              : willPublish ? `处理成功后自动发帖 · ${selectedChannel?.label || "默认板块轮换"}`
+                : "本次自动处理并上架，不发到腾讯频道"}
+          </div>
+          {failed > 0 && <Alert className="page-alert" type="error" showIcon title={`${failed} 个文件上传失败或结果未确认`}
+            description={`${uploadError}。请先在资源库核对。继续上传只会提交尚未尝试的文件。`} />}
+          <div className="upload-actions">
+            {!!fileList.length && <span>已上传 {done} · 待上传 {pending.length}{failed ? ` · 需核对 ${failed}` : ""}</span>}
+            {!!done && <Button disabled={batchUploading} onClick={() => setFileList(files => files.filter(file => file.status !== "done"))}>移除已完成项</Button>}
+            <Button
+              type="primary"
+              icon={<UploadCloud size={16} />}
+              disabled={uploadDisabled || !pending.length}
+              loading={batchUploading}
+              onClick={startUpload}
+            >
+              {failed && pending.length ? "继续上传" : "开始上传"}{pending.length ? `（${pending.length}）` : ""}
+            </Button>
+          </div>
         </div>
-        <div>
-          <span>本次百度同步账号</span>
-          <Select
-            allowClear
-            placeholder={baiduAccounts.length ? "使用默认百度账号" : "未配置百度账号"}
-            value={baiduAccountId}
-            onChange={setBaiduAccountId}
-            disabled={!autoProcess || !baiduAccounts.length}
-            options={baiduAccounts.map((account) => ({
-              value: account.id,
-              label: `${account.label}${account.isDefault ? " · 默认" : ""}${account.accountName ? ` · ${account.accountName}` : ""}`,
-            }))}
-          />
-        </div>
-      </div>
-      {!quarkAccounts.length || !baiduAccounts.length ? (
-        <Alert
-          className="page-alert"
-          type={hasAnyStorageAccount ? "warning" : "error"}
-          showIcon
-          message={hasAnyStorageAccount ? "网盘默认账号未配置完整" : "未配置网盘账号"}
-          description={hasAnyStorageAccount
-            ? "上传处理会继续执行；缺少对应网盘账号时会在任务提醒里记录同步失败。请到“网盘账号”补齐授权和默认账号配置。"
-            : "自动处理至少需要一个百度或夸克账号。请先到“网盘账号”新增并授权，或关闭自动处理后先上传为草稿。"}
-        />
-      ) : null}
-      <Upload.Dragger {...props} className="upload-dragger">
-        <UploadCloud size={42} />
-        <h2>拖拽壁纸文件到这里</h2>
-        <p>支持 JPG、PNG、WebP、GIF、AVIF、MP4、MOV、WebM；默认单文件上限 300MB。</p>
-      </Upload.Dragger>
-      <div className="upload-actions">
-        <Button
-          type="primary"
-          icon={<UploadCloud size={16} />}
-          disabled={!fileList.length || batchUploading || fileList.some((file) => file.status === "uploading")}
-          loading={batchUploading}
-          onClick={startUpload}
-        >
-          开始上传{fileList.length ? `（${fileList.length}）` : ""}
-        </Button>
-      </div>
+      </div>}
     </section>
   );
 }

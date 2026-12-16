@@ -21,6 +21,8 @@ import { BaiduStorageService } from "../storage/baidu-storage.service";
 import { QuarkStorageService } from "../storage/quark-storage.service";
 import { StorageAccountService } from "../storage/storage-account.service";
 import { StorageCoordinatorService } from "../storage/storage-coordinator.service";
+import { PostingTrace, postingAccount } from "../tasks/publish-message";
+import type { UploadOrigin } from "../tasks/task-source";
 import { TasksService } from "../tasks/tasks.service";
 import { WdbzkService } from "../wdbzk/wdbzk.service";
 import { autoSourceIds, autoSourceMeta, normalizeAutoSources, pickNextAutoSource } from "./auto-publish-sources";
@@ -31,6 +33,8 @@ import { AutoPublishCheckpoint, canResumeAutoPublish, isAutoPublishCheckpoint } 
 import { canResumeUpload, UploadCheckpoint, uploadResumeState } from "./upload-checkpoint";
 import { recoverUploadPayload } from "./queue-recovery";
 import { deploymentDraining } from "../../common/deployment-drain";
+
+type PostingTask = { id: string; trace: PostingTrace; progress: number; action: string };
 
 type SystemSettings = {
   defaultAutoProcess: boolean;
@@ -190,10 +194,15 @@ export class AdminService implements OnModuleInit {
       ? board.sourceConfig as Record<string, unknown>
       : {};
     const configuredSources = normalizeAutoSources(board.source, boardConfig);
-    const task = resume || await this.tasks.create("auto_publish", { boardId: board.id }, `正在选择数据源并发帖到 ${boardLabel}`).catch((error) => {
+    // 预览账号不锁定路由，真正发帖时仍按当时的健康状态和轮换顺序选择。
+    const plannedAccount = resume?.checkpoint.publication ? undefined : postingAccount(await this.pickAutoPublishAccount(board).catch(() => null));
+    const trace = new PostingTrace(plannedAccount);
+    trace.record(resume?.checkpoint.publication);
+    const task = resume || await this.tasks.create("auto_publish", { boardId: board.id, plannedAccount }, trace.message(`正在选择数据源并发帖到 ${boardLabel}`)).catch((error) => {
       this.autoDownloadRunning = false;
       throw error;
     });
+    const updateTask = this.taskReporter(task.id, trace);
     let persisted: { path: string; relativePath: string; mimeType: string; originalName: string } | undefined;
     let cover: { path: string; relativePath: string } | undefined;
     let record: { id: string; title: string; assetPath: string | null } | undefined;
@@ -202,7 +211,10 @@ export class AdminService implements OnModuleInit {
     let displayTitle = "";
     let checkpoint = resume?.checkpoint;
     const saveCheckpoint = async (next: AutoPublishCheckpoint) => {
-      await this.prisma.task.update({ where: { id: task.id }, data: { payload: { boardId: board.id, checkpoint: next } as unknown as Prisma.InputJsonValue } });
+      await this.prisma.task.update({ where: { id: task.id }, data: {
+        payload: { boardId: board.id, plannedAccount, checkpoint: next } as unknown as Prisma.InputJsonValue,
+        ...(next.stage === "published" ? { message: trace.message("腾讯频道已发布，正在更新资源状态"), result: {} } : {}),
+      } });
       checkpoint = next;
     };
     try {
@@ -210,28 +222,28 @@ export class AdminService implements OnModuleInit {
       const selectedSource = checkpoint?.source || pickNextAutoSource(configuredSources, boardConfig.lastSource, settings.autoSourceEnabled || {});
       if (!selectedSource) {
         const message = `所选数据源均已停用，跳过发帖`;
-        await this.tasks.update(task.id, { status: "skipped", progress: 100, message });
+        await updateTask({ status: "skipped", progress: 100, message });
         await this.prisma.autoPublishBoard.update({ where: { id: board.id }, data: { lastMessage: message } }).catch(() => undefined);
         return { ok: true, message };
       }
       const nextConfig = { ...boardConfig, sources: configuredSources, lastSource: selectedSource };
       if (!checkpoint) await saveCheckpoint({ version: 1, stage: "download", source: selectedSource, target: { guildId: board.guildId, channelId: board.channelId } });
-      await this.tasks.update(task.id, { status: "running", message: `正在继续处理：${checkpoint!.stage}` });
+      await updateTask({ status: "running", message: `正在继续处理：${checkpoint!.stage}` });
       if (!checkpoint!.wallpaperId) {
         await this.prisma.autoPublishBoard.update({
           where: { id: board.id },
           data: { sourceConfig: nextConfig as Prisma.InputJsonValue },
         });
-        await this.tasks.update(task.id, { status: "running", progress: 8, message: `正在从 ${selectedSource} 拉取壁纸` });
+        await updateTask({ status: "running", progress: 8, message: `正在从 ${selectedSource} 拉取壁纸` });
         const intake = await this.sourceIntake.obtain(selectedSource, {
           config: nextConfig,
           configService: this.config,
           transferKey: task.id,
           resumeBridge: checkpoint?.bridge,
           onBridgeReady: async (bridge) => { await saveCheckpoint({ ...checkpoint!, bridge, stage: "download" }); },
-          onTransferProgress: async (progress) => { await this.tasks.update(task.id, transferTaskUpdate(progress)); },
+          onTransferProgress: async (progress) => { await updateTask(transferTaskUpdate(progress)); },
         }, async (item) => {
-          await this.tasks.update(task.id, { progress: 30, message: "正在保存原图并生成封面" });
+          await updateTask({ progress: 30, message: "正在保存原图并生成封面" });
           await saveCheckpoint({ ...checkpoint!, stage: "asset" });
           persisted = await this.persistWallpaperDownload(item.filePath, item.fileName, item.fileType, task.id);
           cover = await this.createCover(persisted.path, persisted.mimeType, `auto-${task.id}`);
@@ -252,11 +264,11 @@ export class AdminService implements OnModuleInit {
           };
         }, async (tx, created) => {
           const next = { ...checkpoint!, stage: "analyze" as const, wallpaperId: created.id };
-          await tx.task.update({ where: { id: task.id }, data: { payload: { boardId: board.id, checkpoint: next } as unknown as Prisma.InputJsonValue } });
+          await tx.task.update({ where: { id: task.id }, data: { payload: { boardId: board.id, plannedAccount, checkpoint: next } as unknown as Prisma.InputJsonValue } });
         });
         if (!intake.created) {
           const message = "来源素材已被其他任务入库，已跳过，未重复上传或发布";
-          await this.tasks.update(task.id, { status: "skipped", progress: 100, message });
+          await updateTask({ status: "skipped", progress: 100, message });
           await this.prisma.autoPublishBoard.update({ where: { id: board.id }, data: { lastRunAt: new Date(), lastMessage: message } });
           await removeBridgeTransfer(task.id).catch(() => undefined);
           return { ok: true, message };
@@ -276,7 +288,7 @@ export class AdminService implements OnModuleInit {
       }
 
       if (checkpoint!.stage === "analyze") {
-        await this.tasks.update(task.id, { progress: 45, message: "正在 AI 识别分类" });
+        await updateTask({ progress: 45, message: "正在 AI 识别分类" });
         analysis = await this.analyzeNow(record.id);
       } else {
         analysis = checkpoint!.analysis;
@@ -294,7 +306,7 @@ export class AdminService implements OnModuleInit {
           where: { id: record.id },
           data: { assetPath: null, coverPath: null, coverUrl: null, title: displayTitle },
         }).catch(() => undefined);
-        await this.tasks.update(task.id, { status: "skipped", progress: 100, message, result: { ok: true, skipped: true, cleaned: true } });
+        await updateTask({ status: "skipped", progress: 100, message, result: { ok: true, skipped: true, cleaned: true } });
         await this.prisma.autoPublishBoard.update({ where: { id: board.id }, data: { lastMessage: message } }).catch(() => undefined);
         await removeBridgeTransfer(task.id).catch((error) => this.logger.warn(`桥接缓存清理失败：${(error as Error).message}`));
         return { ok: true, message };
@@ -305,7 +317,7 @@ export class AdminService implements OnModuleInit {
       const type = persisted?.mimeType.startsWith("video/") ? WallpaperType.live : WallpaperType.static;
       let storageWarnings = checkpoint!.storageWarnings || [];
       if (checkpoint!.stage === "storage") {
-        await this.tasks.update(task.id, { progress: 62, message: "正在上传网盘" });
+        await updateTask({ progress: 62, message: "正在上传网盘" });
         await saveCheckpoint({ ...checkpoint!, stage: "storage_inflight" });
         const storageResults = await this.storage.syncWallpaper(record.id, localAsset, analysis.title || record.title, type, analysis.tags);
         uploaded = storageResults.some((row) => row.ok);
@@ -320,7 +332,8 @@ export class AdminService implements OnModuleInit {
         if (!account) throw new Error(`没有【${boardLabel}】开启自动发帖的频道账号`);
         const isVideo = type === WallpaperType.live;
         await this.prisma.wallpaper.update({ where: { id: record.id }, data: { title: displayTitle, type, status: WallpaperStatus.pending_review } });
-        await this.tasks.update(task.id, { progress: 82, message: "正在发布到腾讯频道" });
+        trace.planned = postingAccount(account);
+        await updateTask({ progress: 82, message: "正在发布到腾讯频道" });
         await saveCheckpoint({ ...checkpoint!, stage: "publish_inflight" });
         publication = await this.channel.publish({
           accountId: account.id,
@@ -328,8 +341,9 @@ export class AdminService implements OnModuleInit {
           imagePaths: !isVideo && existsSync(localAsset) ? [localAsset] : [],
           videoPaths: isVideo && existsSync(localAsset) ? [localAsset] : [],
           topicNames: analysis.tags.slice(0, 6),
-          onAccountSwitch: async (message) => { await this.tasks.update(task.id, { progress: 82, message }); },
+          ...this.channelProgress({ id: task.id, trace, progress: 82, action: "正在发布到腾讯频道" }),
         });
+        trace.record(publication);
         await saveCheckpoint({ ...checkpoint!, stage: "published", publication });
       }
       if (!publication) throw new Error("外部处理结果不明确，需要人工核对，禁止自动重发");
@@ -339,7 +353,7 @@ export class AdminService implements OnModuleInit {
       if (persisted) await this.removeUploadedFile(persisted.path);
       await this.prisma.wallpaper.update({ where: { id: record.id }, data: { assetPath: null } });
       const message = `已发布「${displayTitle}」到 ${boardLabel}${publication.switchReasons?.length ? `（${describeChannelSwitches(publication.switchReasons)}）` : ""}${storageWarnings.length ? `（${storageWarnings.join("；")}）` : ""}`;
-      await this.tasks.update(task.id, { status: "success", progress: 100, message, result: { ok: true, accountId: publication.accountId, switchedAccounts: publication.switchedAccounts, switchReasons: publication.switchReasons } });
+      await updateTask({ status: "success", progress: 100, message, result: { ok: true, accountId: publication.accountId, accountLabel: publication.accountLabel, switchedAccounts: publication.switchedAccounts, switchReasons: publication.switchReasons } });
       await this.prisma.autoPublishBoard.update({ where: { id: board.id }, data: { lastRunAt: new Date(), lastMessage: message } });
       await removeBridgeTransfer(task.id).catch((error) => this.logger.warn(`桥接缓存清理失败：${(error as Error).message}`));
       return { ok: true, message };
@@ -385,7 +399,7 @@ export class AdminService implements OnModuleInit {
         }
       }
       if (!resumable) await removeBridgeTransfer(task.id).catch(() => undefined);
-      await this.tasks.update(task.id, { status: "failed", error: message, message: bridgeExpired ? "桥接临时文件已失效，继续时将重新获取壁纸（可能更换素材），不会续传旧地址" : resumable ? "处理失败，可在 24 小时内从失败阶段继续（桥接未传完文件受远端有效期限制）" : "处理失败，外部结果需人工核对，未自动重试", result: { resumable, stage: checkpoint?.stage, bridgeExpired, failures: checkpoint?.failures || [] } }).catch(() => undefined);
+      await updateTask({ status: "failed", error: message, message: bridgeExpired ? "桥接临时文件已失效，继续时将重新获取壁纸（可能更换素材），不会续传旧地址" : resumable ? "处理失败，可在 24 小时内从失败阶段继续（桥接未传完文件受远端有效期限制）" : "处理失败，外部结果需人工核对，未自动重试", result: { resumable, lastPublishAttempt: trace.attempt, stage: checkpoint?.stage, bridgeExpired, failures: checkpoint?.failures || [] } }).catch(() => undefined);
       await this.prisma.autoPublishBoard.update({ where: { id: board.id }, data: { lastMessage: message } }).catch(() => undefined);
       return { ok: false, message };
     } finally {
@@ -612,6 +626,7 @@ export class AdminService implements OnModuleInit {
   private async pickAutoPublishAccount(board: { guildId: string; channelId: string }) {
     const accounts = await this.prisma.channelAccount.findMany({
       where: { autoPublish: true, guildId: board.guildId, channelId: board.channelId },
+      select: { id: true, label: true },
       // unavailableAt 为 null 的账号在 MySQL 升序里排最前：优先健康账号，其次最久未发帖的。
       orderBy: [{ unavailableAt: "asc" }, { lastAutoPublishAt: "asc" }, { createdAt: "asc" }],
       take: 1,
@@ -657,12 +672,13 @@ export class AdminService implements OnModuleInit {
     return { token: this.jwt.sign({ sub: username, role: "admin" }) };
   }
 
-  async createUpload(files: Express.Multer.File[], options?: { autoProcess?: boolean; autoPublish?: boolean; storageSelection?: StorageSelection; channelAccountId?: string; tags?: string[]; batchPublish?: boolean; batchKey?: string; batchTotal?: number; title?: string }) {
+  async createUpload(files: Express.Multer.File[], options?: { origin?: UploadOrigin; autoProcess?: boolean; autoPublish?: boolean; storageSelection?: StorageSelection; channelAccountId?: string; tags?: string[]; batchPublish?: boolean; batchKey?: string; batchTotal?: number; title?: string }) {
     if (!files.length) throw new BadRequestException("请选择要上传的壁纸文件");
     const settings = await this.getSettings();
     const autoProcess = options?.autoProcess ?? settings.defaultAutoProcess;
     const autoPublish = options?.autoPublish ?? settings.defaultAutoPublish;
     const batchKey = options?.batchKey?.trim() || undefined;
+    const origin = options?.origin || "admin_upload";
     const manualTitle = options?.title?.trim() || undefined;
     const manualTags = unique((options?.tags || []).map((name) => name.trim()).filter(Boolean));
     const manualTagModels = await Promise.all(manualTags.map((name) => this.prisma.tag.upsert({
@@ -705,6 +721,8 @@ export class AdminService implements OnModuleInit {
             orientation,
             autoPublish,
             manualTitle,
+            // 暂存草稿、稍后处理或单独从资源库发帖时，初次上传任务可能不存在或已过期。
+            wallpaperSources: { create: { source: origin, sourceId: nanoid() } },
             ...(batchKey ? { batchKey } : {}),
             manualTags: manualTags.length ? manualTags : undefined,
             ...(manualTags.length ? {
@@ -760,17 +778,17 @@ export class AdminService implements OnModuleInit {
       return created;
     }
     if (options?.batchPublish === true) {
-      const batch = await this.enqueueProcessWallpaperBatch(ids, options?.storageSelection, options?.channelAccountId, { publish: autoPublish === true });
+      const batch = await this.enqueueProcessWallpaperBatch(ids, options?.storageSelection, options?.channelAccountId, { publish: autoPublish === true, origin });
       return created.map((item) => ({ ...item, queued: batch }));
     }
     const allStatic = created.every((item) => item.type !== WallpaperType.live);
     if (shouldMergeUpload({ autoPublish, batchPublish: options?.batchPublish, postMode: settings.uploadMultiPostMode, count: ids.length, allStatic })) {
-      const batch = await this.enqueueProcessWallpaperBatch(ids, options?.storageSelection, options?.channelAccountId);
+      const batch = await this.enqueueProcessWallpaperBatch(ids, options?.storageSelection, options?.channelAccountId, { origin });
       return created.map((item) => ({ ...item, queued: batch }));
     }
     const queued: Array<{ queued: boolean; taskId: string }> = [];
     for (const id of ids) {
-      queued.push(await this.enqueueProcessWallpaper(id, options?.storageSelection, autoPublish ? options?.channelAccountId : undefined));
+      queued.push(await this.enqueueProcessWallpaper(id, options?.storageSelection, autoPublish ? options?.channelAccountId : undefined, origin));
     }
     return created.map((item, index) => ({ ...item, queued: queued[index] }));
   }
@@ -1431,14 +1449,15 @@ export class AdminService implements OnModuleInit {
     return { updated: wallpaperIds.length };
   }
 
-  async enqueueProcessWallpaper(id: string, storageSelection?: StorageSelection, channelAccountId?: string) {
+  async enqueueProcessWallpaper(id: string, storageSelection?: StorageSelection, channelAccountId?: string, origin?: UploadOrigin) {
     await this.assertStorageReady(storageSelection);
-    const payload = { queuePayloadVersion: 1, wallpaperId: id, ...(storageSelection ? { storageSelection } : {}), ...(channelAccountId ? { channelAccountId } : {}) };
-    const delay = await this.uploadProcessingDelayMs([id]);
+    const { delay, autoPublish } = await this.uploadSchedule([id]);
+    const plannedAccount = autoPublish ? postingAccount(await this.getChannelAccountForPublish(channelAccountId).catch(() => null)) : undefined;
+    const payload = { queuePayloadVersion: 1, wallpaperId: id, plannedAccount, origin, ...(storageSelection ? { storageSelection } : {}), ...(channelAccountId ? { channelAccountId } : {}) };
     const task = await this.tasks.create(
       "upload_asset",
       payload,
-      delay > 0 ? "已进入队列，等待空闲时段自动处理" : "开始处理壁纸",
+      new PostingTrace(plannedAccount).message(delay > 0 ? "已进入队列，等待空闲时段自动处理" : "开始处理壁纸"),
     );
     await this.wallpaperQueue.add(
       "process-wallpaper",
@@ -1450,12 +1469,16 @@ export class AdminService implements OnModuleInit {
 
   /** 手动标题无需 AI，直接进入正常队列；混合批次仍按 AI 时段处理。 */
   async uploadProcessingDelayMs(ids: string[]): Promise<number> {
+    return (await this.uploadSchedule(ids)).delay;
+  }
+
+  private async uploadSchedule(ids: string[]) {
     const wallpapers = await this.prisma.wallpaper.findMany({
       where: { id: { in: ids } },
-      select: { manualTitle: true },
+      select: { manualTitle: true, autoPublish: true },
     });
-    if (wallpapers.length === new Set(ids).size && wallpapers.length > 0 && wallpapers.every((item) => item.manualTitle?.trim())) return 0;
-    return this.idleWindowDelayMs();
+    const manual = wallpapers.length === new Set(ids).size && wallpapers.length > 0 && wallpapers.every((item) => item.manualTitle?.trim());
+    return { delay: manual ? 0 : await this.idleWindowDelayMs(), autoPublish: wallpapers.some(item => item.autoPublish) };
   }
 
   /** 当前处于空闲窗口返回 0；否则返回距离下一个空闲窗口开始的毫秒数。 */
@@ -1501,17 +1524,23 @@ export class AdminService implements OnModuleInit {
     const task = await this.prisma.task.findUnique({ where: { id: taskId } });
     const savedPayload = (task?.payload || {}) as Record<string, any>;
     const cp: UploadCheckpoint = savedPayload.uploadCheckpoints?.[id] || { version: 1, stage: "analysis", drives: {} };
+    const trace = new PostingTrace(savedPayload.plannedAccount);
+    trace.record(cp.publication);
+    const updateTask = this.taskReporter(taskId, trace);
     const save = async () => {
       const current = await this.prisma.task.findUnique({ where: { id: taskId }, select: { payload: true } });
       const payload = (current?.payload || {}) as Record<string, any>;
-      await this.prisma.task.update({ where: { id: taskId }, data: { payload: { ...payload, uploadCheckpoints: { ...payload.uploadCheckpoints, [id]: cp } } as unknown as Prisma.InputJsonValue } });
+      await this.prisma.task.update({ where: { id: taskId }, data: {
+        payload: { ...payload, uploadCheckpoints: { ...payload.uploadCheckpoints, [id]: cp } } as unknown as Prisma.InputJsonValue,
+        ...(cp.stage === "done" && cp.publication ? { message: trace.message("腾讯频道已发布，等待完成上架"), result: {} } : {}),
+      } });
     };
     try {
       if (!canResumeUpload(cp)) throw new Error(`任务停在 ${cp.stage}，外部结果不明确，需人工核对`);
       if (cp.stage === "skipped") return { skipped: true, reason: "AI 审核未通过" };
       if (cp.stage === "done") {
         if (!skipPublish) await this.finalizeUploadedWallpaper(id);
-        if (finalizeTask) await this.tasks.update(taskId, { status: "success", progress: 100, message: "已补齐处理结果，未重复发布" });
+        if (finalizeTask) await updateTask({ status: "success", progress: 100, message: "已补齐处理结果，未重复发布" });
         return { ok: true, warnings: [] };
       }
       await save();
@@ -1526,7 +1555,7 @@ export class AdminService implements OnModuleInit {
         analysis = cp.analysis;
       } else if (wallpaper.manualTitle) {
         // 手动填写标题：跳过 AI 调用，直接使用手动标题与标签。
-        await this.tasks.update(taskId, { status: "running", progress: 10, message: "跳过 AI，使用手动标题与标签" });
+        await updateTask({ status: "running", progress: 10, message: "跳过 AI，使用手动标题与标签" });
         analysis = {
           title: wallpaper.title || wallpaper.manualTitle,
           type: detectType(wallpaper.mimeType || "", wallpaper.originalName) as WallpaperAnalysis["type"],
@@ -1536,13 +1565,13 @@ export class AdminService implements OnModuleInit {
           summary: "用户手动填写，跳过 AI 识别",
         };
       } else {
-        await this.tasks.update(taskId, { status: "running", progress: 10, message: "正在 AI 识别" });
+        await updateTask({ status: "running", progress: 10, message: "正在 AI 识别" });
         analysis = await this.analyzeNow(id);
       }
       taskResult.ai = { safe: analysis.safe, sensitiveFlags: analysis.sensitiveFlags, tags: analysis.tags };
       if (!analysis.safe) {
         cp.analysis = analysis; cp.stage = "skipped"; await save();
-        await this.tasks.update(taskId, { status: "skipped", progress: 100, message: "AI 审核未通过，已禁止上架", result: taskResult });
+        await updateTask({ status: "skipped", progress: 100, message: "AI 审核未通过，已禁止上架", result: taskResult });
         return { skipped: true, reason: "AI 审核未通过" };
       }
 
@@ -1550,7 +1579,7 @@ export class AdminService implements OnModuleInit {
 
       if (cp.stage === "storage") {
         if (!wallpaper.assetPath || !existsSync(join(process.cwd(), "storage", "public", wallpaper.assetPath))) throw new Error("原文件不存在，无法继续网盘同步");
-        await this.tasks.update(taskId, { progress: 38, message: "正在同步夸克/百度网盘" });
+        await updateTask({ progress: 38, message: "正在同步夸克/百度网盘" });
         const storageResults = await this.storage.syncWallpaperResumable(id, join(process.cwd(), "storage", "public", wallpaper.assetPath), wallpaper.title, wallpaper.type, analysis.tags, storageSelection, cp.drives, save);
         taskResult.storage = storageResults;
         warnings.push(...storageResults
@@ -1560,7 +1589,7 @@ export class AdminService implements OnModuleInit {
       }
 
       if (cp.stage === "resources") {
-      await this.tasks.update(taskId, { progress: 68, message: "正在同步 wdbzk 资源库" });
+      await updateTask({ progress: 68, message: "正在同步 wdbzk 资源库" });
       const links = await this.prisma.storageLink.findMany({ where: { wallpaperId: id, isActive: true } });
       for (const link of links.filter((item) => !item.wdbzkResourceId)) {
         const fullLink = link.passcode && link.provider === "baidu" && !link.url.includes("pwd=")
@@ -1580,10 +1609,15 @@ export class AdminService implements OnModuleInit {
       await this.assertWallpapersCanPublish([id]);
 
       if (wallpaper.autoPublish && !skipPublish) {
-        await this.tasks.update(taskId, { progress: 84, message: "正在发布到腾讯频道" });
+        await updateTask({ progress: 84, message: "正在发布到腾讯频道" });
         try {
           cp.stage = "channel_inflight"; await save();
-          taskResult.channel = await this.publishWallpaperToChannel(id, channelAccountId);
+          const receipt = await this.publishWallpaperToChannel(id, channelAccountId, false, {
+            id: taskId, trace, progress: 84, action: "正在发布到腾讯频道",
+          });
+          trace.record(receipt);
+          cp.publication = { accountId: receipt.accountId, accountLabel: receipt.accountLabel };
+          taskResult.channel = receipt;
         } catch (error) {
           if (error instanceof ChannelPublishRejectedError) { cp.stage = "channel"; await save(); }
           throw error;
@@ -1598,7 +1632,7 @@ export class AdminService implements OnModuleInit {
       if (!skipPublish) await this.finalizeUploadedWallpaper(id);
       taskResult.warnings = warnings;
       if (finalizeTask) {
-        await this.tasks.update(taskId, {
+        await updateTask({
           status: "success",
           progress: 100,
           message: warnings.length ? `处理完成并已上架，存在 ${warnings.length} 条提醒` : "处理完成并已上架",
@@ -1607,7 +1641,7 @@ export class AdminService implements OnModuleInit {
       }
       return { ok: true, warnings };
     } catch (error) {
-      await this.tasks.update(taskId, { status: "failed", error: (error as Error).message, message: canResumeUpload(cp) ? "上传处理失败，可从已保存阶段继续" : "外部处理结果不明确，需人工核对", result: { resumable: canResumeUpload(cp), stage: cp.stage, needsUploadConfirmation: Object.values(cp.drives).some((drive) => drive?.phase === "uploading") } });
+      await updateTask({ status: "failed", error: (error as Error).message, message: canResumeUpload(cp) ? "上传处理失败，可从已保存阶段继续" : "外部处理结果不明确，需人工核对", result: { lastPublishAttempt: trace.attempt, resumable: canResumeUpload(cp), stage: cp.stage, needsUploadConfirmation: Object.values(cp.drives).some((drive) => drive?.phase === "uploading") } });
       throw error;
     }
   }
@@ -1632,15 +1666,16 @@ export class AdminService implements OnModuleInit {
     await this.prisma.wallpaper.update({ where: { id }, data: { assetPath: null } }).catch(() => undefined);
   }
 
-  async enqueueProcessWallpaperBatch(ids: string[], storageSelection?: StorageSelection, channelAccountId?: string, options?: { publish?: boolean }) {
+  async enqueueProcessWallpaperBatch(ids: string[], storageSelection?: StorageSelection, channelAccountId?: string, options?: { publish?: boolean; origin?: UploadOrigin }) {
     if (!ids.length) throw new BadRequestException("请选择要处理的壁纸");
     await this.assertStorageReady(storageSelection);
     const delay = await this.uploadProcessingDelayMs(ids);
     const publish = options?.publish !== false;
+    const plannedAccount = publish ? postingAccount(await this.getChannelAccountForPublish(channelAccountId).catch(() => null)) : undefined;
     const task = await this.tasks.create(
       "upload_asset",
-      { wallpaperIds: ids, batch: true, queuePayloadVersion: 1, publish, ...(storageSelection ? { storageSelection } : {}), ...(channelAccountId ? { channelAccountId } : {}) },
-      delay > 0 ? "已进入队列，等待空闲时段批量处理" : `批量处理 ${ids.length} 张壁纸`,
+      { wallpaperIds: ids, batch: true, queuePayloadVersion: 1, publish, plannedAccount, origin: options?.origin, ...(storageSelection ? { storageSelection } : {}), ...(channelAccountId ? { channelAccountId } : {}) },
+      new PostingTrace(plannedAccount).message(delay > 0 ? "已进入队列，等待空闲时段批量处理" : `批量处理 ${ids.length} 张壁纸`),
     );
     await this.wallpaperQueue.add(
       "process-wallpaper-batch",
@@ -1663,7 +1698,7 @@ export class AdminService implements OnModuleInit {
     if (updated.count === 0) return { queued: false, count: 0 };
     const batch = await this.prisma.wallpaper.findMany({ where: { batchKey, autoPublish: publish }, select: { id: true } });
     const ids = batch.map((item) => item.id);
-    const queued = await this.enqueueProcessWallpaperBatch(ids, undefined, undefined, { publish });
+    const queued = await this.enqueueProcessWallpaperBatch(ids, undefined, undefined, { publish, origin: "mini_upload" });
     return { queued: true, count: ids.length, taskId: queued.taskId };
   }
 
@@ -1672,10 +1707,16 @@ export class AdminService implements OnModuleInit {
     const warnings: string[] = [];
     const taskResult: Record<string, unknown> = {};
     const publish = options?.publish !== false;
+    const trace = new PostingTrace();
+    const updateTask = this.taskReporter(taskId, trace);
     try {
+      if (publish) {
+        const saved = await this.prisma.task.findUnique({ where: { id: taskId }, select: { payload: true } });
+        await trace.restoreBatch(this.prisma, (saved?.payload || {}) as Record<string, unknown>);
+      }
       const processedIds: string[] = [];
       for (let i = 0; i < ids.length; i++) {
-        await this.tasks.update(taskId, { status: "running", progress: Math.round((i / ids.length) * 80), message: `正在处理第 ${i + 1}/${ids.length} 张` });
+        await updateTask({ status: "running", progress: Math.round((i / ids.length) * 80), message: `正在处理第 ${i + 1}/${ids.length} 张` });
         try {
           const result = await this.runProcessWallpaper(ids[i], taskId, storageSelection, channelAccountId, { skipPublish: true, finalizeTask: false });
           if (result.ok && result.skipped !== true) processedIds.push(ids[i]);
@@ -1701,22 +1742,28 @@ export class AdminService implements OnModuleInit {
           for (let i = 0; i < statics.length; i += 18) groups.push(statics.slice(i, i + 18));
           for (const liveId of lives) groups.push([liveId]);
         }
-        await this.tasks.update(taskId, { progress: 88, message: separatePosts ? "正在逐张发帖到腾讯频道" : "正在合并发帖到腾讯频道" });
+        await updateTask({ progress: 88, message: "正在核对腾讯频道发帖进度" });
         for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
           const group = groups[groupIndex];
           const current = await this.prisma.task.findUnique({ where: { id: taskId }, select: { payload: true } });
           const payload = (current?.payload || {}) as Record<string, any>;
           const key = group.join("|");
           const previous = payload.uploadGroups?.[key];
-          if (previous?.status === "done") { published.push(previous.result); continue; }
+          if (previous?.status === "done") { trace.record(previous.result); published.push(previous.result); continue; }
           if (previous?.status === "inflight") throw new Error("批次发帖结果不明确，需人工核对，未自动重发");
           const saveGroup = async (status: string, result?: unknown) => {
             payload.uploadGroups = { ...payload.uploadGroups, [key]: { status, ...(result ? { result } : {}) } };
-            await this.prisma.task.update({ where: { id: taskId }, data: { payload: payload as Prisma.InputJsonValue } });
+            await this.prisma.task.update({ where: { id: taskId }, data: {
+              payload: payload as Prisma.InputJsonValue,
+              ...(status === "done" ? { message: trace.message(`腾讯频道已发布第 ${groupIndex + 1}/${groups.length} 帖，等待后续处理`), result: {} } : {}),
+            } });
           };
           await saveGroup("inflight");
           try {
-            const result = await this.publishWallpapersToChannel(group, channelAccountId);
+            const result = await this.publishWallpapersToChannel(group, channelAccountId, false, {
+              id: taskId, trace, progress: 88, action: `正在向腾讯频道发布第 ${groupIndex + 1}/${groups.length} 帖`,
+            });
+            trace.record(result);
             await saveGroup("done", result);
             published.push(result);
           } catch (error) {
@@ -1727,6 +1774,7 @@ export class AdminService implements OnModuleInit {
             await sleep(randomDelayMs(separatePostGapMs));
           }
         }
+        await updateTask({ progress: 96, message: "腾讯频道已发布，正在完成上架" });
         for (const id of processedIds) await this.finalizeUploadedWallpaper(id);
         await sleep(randomDelayMs(batchPostGapMs));
       } else if (publish) {
@@ -1738,7 +1786,7 @@ export class AdminService implements OnModuleInit {
       taskResult.channel = published;
       taskResult.processed = processedIds;
       taskResult.warnings = warnings;
-      await this.tasks.update(taskId, {
+      await updateTask({
         status: "success",
         progress: 100,
         message: warnings.length
@@ -1751,12 +1799,71 @@ export class AdminService implements OnModuleInit {
       return { ok: true, count: processedIds.length, posts: published.length, warnings };
     } catch (error) {
       const task = await this.prisma.task.findUnique({ where: { id: taskId }, select: { payload: true } });
-      await this.tasks.update(taskId, { status: "failed", error: (error as Error).message, message: "批量处理暂停，已保留各项处理进度", result: uploadResumeState(task?.payload) });
+      await updateTask({ status: "failed", error: (error as Error).message, message: "批量处理暂停，已保留各项处理进度", result: { ...uploadResumeState(task?.payload), lastPublishAttempt: trace.attempt } });
       throw error;
     }
   }
 
-  async publishWallpaperToChannel(id: string, accountId?: string, manualReviewConfirmed = false) {
+  private taskReporter(taskId: string, trace: PostingTrace) {
+    return (data: Parameters<TasksService["update"]>[1]) => this.tasks.update(taskId, {
+      ...data, message: data.message && trace.message(data.message),
+    });
+  }
+
+  private channelProgress(task: PostingTask): Pick<Parameters<ChannelService["publish"]>[0], "onAccountAttempt" | "onAccountSwitch"> {
+    return {
+      onAccountAttempt: async (account) => {
+        task.trace.attempt = account;
+        await this.tasks.update(task.id, {
+          status: "running", progress: task.progress, message: task.trace.message(task.action),
+          result: { lastPublishAttempt: account },
+        });
+      },
+      onAccountSwitch: async (message) => {
+        await this.tasks.update(task.id, { progress: task.progress, message });
+      },
+    };
+  }
+
+  /** 已有上传任务时复用同一行。手动直发只记操作结果，不入 Redis 队列或自动重试。 */
+  private async publishWithTask(input: Parameters<ChannelService["publish"]>[0], account: { id: string; label: string },
+    wallpaperIds: string[], parent?: PostingTask) {
+    if (!parent && deploymentDraining()) throw new BadRequestException("部署维护中，请稍后发帖");
+    const trace = parent?.trace || new PostingTrace();
+    trace.planned = postingAccount(account);
+    const action = `正在手动发布 ${wallpaperIds.length} 张壁纸到腾讯频道`;
+    const task = parent || {
+      id: (await this.tasks.create("channel_publish", { wallpaperIds, plannedAccount: trace.planned }, trace.message(action))).id,
+      trace, progress: 50, action,
+    };
+    // 部署脚本有可能在任务行提交之前开始排空，此时它看不到这条记录。
+    if (!parent && deploymentDraining()) {
+      const message = "部署维护中，本次未发出，请稍后发帖";
+      await this.tasks.update(task.id, { status: "skipped", progress: 100, message: trace.message(message) });
+      throw new BadRequestException(message);
+    }
+    try {
+      const result = await this.channel.publish({ ...input, ...this.channelProgress(task) });
+      if (!parent) {
+        trace.record(result);
+        await this.tasks.update(task.id, {
+          status: "success", progress: 100, message: trace.message(result.message || "腾讯频道发布成功"),
+          result: { ok: true, accountId: result.accountId, accountLabel: result.accountLabel, switchReasons: result.switchReasons },
+        }).catch(() => this.logger.warn(`手动发帖已完成，任务 ${task.id} 的回执写入失败，请勿重发`));
+      }
+      return result;
+    } catch (error) {
+      if (!parent) {
+        const message = error instanceof ChannelPublishRejectedError ? "频道拒绝发帖" : "发帖结果未确认，请先在频道核对";
+        await this.tasks.update(task.id, {
+          status: "failed", message: trace.message(message), error: shortError(error), result: { lastPublishAttempt: trace.attempt },
+        }).catch(() => this.logger.warn(`未能保存手动发帖任务 ${task.id} 的失败状态`));
+      }
+      throw error;
+    }
+  }
+
+  async publishWallpaperToChannel(id: string, accountId?: string, manualReviewConfirmed = false, parent?: PostingTask) {
     const account = await this.getChannelAccountForPublish(accountId);
     if (!account) throw new BadRequestException("未配置腾讯频道账号");
     const wallpaper = await this.prisma.wallpaper.findUnique({
@@ -1775,20 +1882,20 @@ export class AdminService implements OnModuleInit {
       coverPath: absoluteCover,
       assetPath: absoluteAsset,
     }]);
-    const result = await this.channel.publish({
+    const result = await this.publishWithTask({
       accountId: account.id,
       content,
       imagePaths: isVideo ? [] : absoluteAsset ? [absoluteAsset] : absoluteCover ? [absoluteCover] : [],
       videoPaths: isVideo && absoluteAsset ? [absoluteAsset] : [],
       topicNames: wallpaper.tags.map(({ tag }) => tag.name).slice(0, 6),
-    });
+    }, account, [id], parent);
     await this.markAccountPublishUsed(result.accountId);
     // 发帖附件已用完，网盘也有备份：原图到此完成使命，立即回收（文件缺失时静默跳过）。
     await this.discardOriginalAfterBackup(id).catch(() => undefined);
     return result;
   }
 
-  async publishWallpapersToChannel(ids: string[] | undefined, accountId?: string, manualReviewConfirmed = false) {
+  async publishWallpapersToChannel(ids: string[] | undefined, accountId?: string, manualReviewConfirmed = false, parent?: PostingTask) {
     const uniqueIds = requiredWallpaperIds(ids);
     const account = await this.getChannelAccountForPublish(accountId);
     if (!account) throw new BadRequestException("未配置腾讯频道账号");
@@ -1826,13 +1933,13 @@ export class AdminService implements OnModuleInit {
     const videoPaths = liveItems.length && liveItems[0].assetPath
       ? [join(process.cwd(), "storage", "public", liveItems[0].assetPath)]
       : [];
-    const result = await this.channel.publish({
+    const result = await this.publishWithTask({
       accountId: account.id,
       content,
       imagePaths,
       videoPaths,
       topicNames: tags,
-    });
+    }, account, uniqueIds, parent);
     await this.markAccountPublishUsed(result.accountId);
     // 发帖附件已用完，网盘也有备份：发布涉及的原图立即回收（WallMuse 素材与缺失文件自动跳过）。
     for (const item of wallpapers) await this.discardOriginalAfterBackup(item.id).catch(() => undefined);
@@ -2124,12 +2231,13 @@ export class AdminService implements OnModuleInit {
 
   private async getChannelAccountForPublish(accountId?: string) {
     const id = accountId?.trim();
-    if (id) return this.prisma.channelAccount.findUnique({ where: { id } });
+    if (id) return this.prisma.channelAccount.findUnique({ where: { id }, select: { id: true, label: true } });
     const fallback = await this.channel.getDefaultAccount();
     if (!fallback) return null;
     // 未显式指定账号时（如小程序上传自动发帖），在默认频道所属板块内，于开启自动发帖的账号里轮换最近未使用者。
     const rotating = await this.prisma.channelAccount.findMany({
       where: { autoPublish: true, guildId: fallback.guildId, channelId: fallback.channelId },
+      select: { id: true, label: true },
       // 与自动发帖一致：健康账号优先（unavailableAt 为 NULL 在 MySQL 升序里排最前），再轮换最久未发帖的。
       orderBy: [{ unavailableAt: "asc" }, { lastAutoPublishAt: "asc" }, { createdAt: "asc" }],
       take: 1,

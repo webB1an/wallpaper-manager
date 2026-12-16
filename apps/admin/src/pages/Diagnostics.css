@@ -1,0 +1,44 @@
+.diagnostics {
+  container-type: inline-size;
+  --table-min-width: 100%;
+}
+
+.diagnostics .diagnostic-message {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.diagnostics .diagnostic-message code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diagnostics .final-steps-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+}
+
+.diagnostics .final-step > div > span {
+  line-height: 1.5;
+  font-size: 13px;
+}
+
+@container (max-width: 840px) {
+  .diagnostics .stack-table .ant-table-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .diagnostics .ant-table-cell:first-child {
+    font-weight: 600;
+  }
+
+  .diagnostics .ant-table-cell:nth-child(n+3) {
+    grid-column: 1 / -1;
+  }
+
+  .diagnostics .stack-table .ant-table .ant-table-tbody > tr.ant-table-row > td.ant-table-cell:empty {
+    display: none;
+  }
+
+  .diagnostics .ant-btn-sm {
+    min-height: 32px;
+  }
+}

@@ -13,7 +13,7 @@ export interface AutoPublishCheckpoint {
   wallpaperId?: string;
   analysis?: { title?: string; safe: boolean; sensitiveFlags: string[]; tags: string[] };
   storageWarnings?: string[];
-  publication?: { accountId: string; switchedAccounts?: number; switchReasons?: ChannelSwitchEvent[] };
+  publication?: { accountId: string; accountLabel?: string; switchedAccounts?: number; switchReasons?: ChannelSwitchEvent[] };
 }
 
 /** Never replay an external side effect whose result was not durably recorded. */
