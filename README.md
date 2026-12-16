@@ -59,6 +59,7 @@ npm run readiness:miniprogram
 ```
 
 Storage authorization is completed in the admin web console, not as a shared server login. Open `网盘账号`, add one or more Baidu/Quark accounts, authorize each account, then choose the default account per provider.
+Baidu requires `bdpan` 3.9.0 or newer. Confirm the safety notice, open the authorization page, then return to the dialog and click `我已授权，检查登录`. Quark still accepts a code or callback URL.
 For per-batch routing, the upload page and resource-library processing dialog can override the default Baidu/Quark accounts.
 
 Tencent Channel authorization is also completed in the admin web console. Open `腾讯频道`, add one or more tokens, choose guild/channel, and set a default account for system defaults. Upload batches can choose a channel account for auto-posting, and manual channel publishing can choose an account per post.

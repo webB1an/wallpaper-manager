@@ -184,27 +184,26 @@ export class PublicService implements OnModuleInit, OnModuleDestroy {
     const period = periodDays(query.sort);
     if (period) {
       const since = new Date(Date.now() - period * 24 * 60 * 60 * 1000);
-      const [allItems, counts] = await Promise.all([
-        this.prisma.wallpaper.findMany({
-          where,
-          include: { tags: { include: { tag: true }, orderBy: [{ sortOrder: "asc" }, { tagId: "asc" }] } },
-        }),
-        this.prisma.wallpaperClick.groupBy({
-          by: ["wallpaperId"],
-          where: { createdAt: { gte: since } },
-          _count: { _all: true },
-        }),
-      ]);
-      const countMap = new Map(counts.map((row) => [row.wallpaperId, row._count._all]));
-      const sorted = allItems
-        .sort((left, right) => {
-          const diff = (countMap.get(right.id) || 0) - (countMap.get(left.id) || 0);
-          return diff || right.downloadCount - left.downloadCount;
-        });
-      const total = sorted.length;
-      const items = sorted.slice((page - 1) * pageSize, page * pageSize).map(wallpaperCard);
+      // 仅取排名字段，按时间过滤关联计数时保留零点击壁纸。完整卡片和标签只查询当页。
+      const ranked = await this.prisma.wallpaper.findMany({
+        where,
+        select: {
+          id: true,
+          downloadCount: true,
+          _count: { select: { clicks: { where: { createdAt: { gte: since } } } } },
+        },
+        orderBy: { id: "asc" },
+      });
+      ranked.sort((left, right) => right._count.clicks - left._count.clicks || right.downloadCount - left.downloadCount);
+      const total = ranked.length;
+      const ids = ranked.slice((page - 1) * pageSize, page * pageSize).map((item) => item.id);
+      const items = ids.length
+        ? await this.prisma.wallpaper.findMany({ where: { ...where, id: { in: ids } }, select: wallpaperCardSelect })
+        : [];
+      const rank = new Map(ids.map((id, index) => [id, index]));
+      items.sort((left, right) => rank.get(left.id)! - rank.get(right.id)!);
       void this.recordSearch(keyword, total, openid);
-      return { list: items, total, page, pageSize };
+      return { list: items.map(wallpaperCard), total, page, pageSize };
     }
     const orderBy = query.sort === "hot"
       ? [{ downloadCount: "desc" as const }, { viewCount: "desc" as const }]
@@ -212,7 +211,7 @@ export class PublicService implements OnModuleInit, OnModuleDestroy {
     const [items, total] = await Promise.all([
       this.prisma.wallpaper.findMany({
         where,
-        include: { tags: { include: { tag: true }, orderBy: [{ sortOrder: "asc" }, { tagId: "asc" }] } },
+        select: wallpaperCardSelect,
         orderBy,
         skip: (page - 1) * pageSize,
         take: pageSize,
@@ -676,7 +675,7 @@ export class PublicService implements OnModuleInit, OnModuleDestroy {
       ? await this.prisma.tag.findMany({ where: { id: { in: tagGroups.map((group) => group.tagId) } } })
       : [];
     const tagNameById = new Map(tags.map((tag) => [tag.id, tag.name]));
-    const coverByTagId = tagGroups.length ? await this.tagCoverMap(tagGroups.map((group) => group.tagId)) : new Map<string, string>();
+    const coverByTagId = await this.tagCoverMap(tagGroups);
     return {
       types: typeGroups
         .map((group) => ({ type: group.type, count: group._count._all }))
@@ -692,24 +691,16 @@ export class PublicService implements OnModuleInit, OnModuleDestroy {
 
   /** 热门标签：按「下载×5 + 浏览」加权热度排序，取前 16 个；壁纸数量做次排序。 */
   private async topTags() {
-    const wallpapers = await this.prisma.wallpaper.findMany({
-      where: { status: WallpaperStatus.published, collectionOnly: false },
-      select: { downloadCount: true, viewCount: true, tags: { select: { tagId: true } } },
-    });
-    const stats = new Map<string, { count: number; heat: number }>();
-    for (const wallpaper of wallpapers) {
-      const heat = wallpaper.downloadCount * 5 + wallpaper.viewCount;
-      for (const { tagId } of wallpaper.tags) {
-        const entry = stats.get(tagId) || { count: 0, heat: 0 };
-        entry.count += 1;
-        entry.heat += heat;
-        stats.set(tagId, entry);
-      }
-    }
-    return [...stats.entries()]
-      .map(([tagId, value]) => ({ tagId, count: value.count, heat: value.heat }))
-      .sort((left, right) => right.heat - left.heat || right.count - left.count)
-      .slice(0, 16);
+    const rows = await this.prisma.$queryRaw<Array<{ tagId: string; total: bigint }>>(Prisma.sql`
+      SELECT wt.tagId, COUNT(*) AS total
+      FROM WallpaperTag wt
+      JOIN Wallpaper w ON w.id = wt.wallpaperId
+      WHERE w.status = ${WallpaperStatus.published} AND w.collectionOnly = FALSE
+      GROUP BY wt.tagId
+      ORDER BY SUM(w.downloadCount * 5 + w.viewCount) DESC, total DESC, wt.tagId ASC
+      LIMIT 16
+    `);
+    return rows.map(({ tagId, total }) => ({ tagId, count: Number(total) }));
   }
 
   async redirect(code: string) {
@@ -760,23 +751,22 @@ export class PublicService implements OnModuleInit, OnModuleDestroy {
     return picks.map(wallpaperCard);
   }
 
-  private async tagCoverMap(tagIds: string[]) {
+  private async tagCoverMap(groups: Array<{ tagId: string; count: number }>) {
     const result = new Map<string, string>();
     const now = Date.now();
-    for (const tagId of tagIds) {
+    for (const [tagId, cached] of this.tagCoverCache) {
+      if (cached.expiresAt <= now) this.tagCoverCache.delete(tagId);
+    }
+    for (const { tagId, count } of groups) {
       const cached = this.tagCoverCache.get(tagId);
-      if (cached && cached.expiresAt > now) {
+      if (cached) {
         result.set(tagId, cached.coverUrl);
         continue;
       }
-      const count = await this.prisma.wallpaperTag.count({
-        where: { tagId, wallpaper: { status: WallpaperStatus.published, collectionOnly: false } },
-      });
-      if (!count) continue;
       const item = await this.prisma.wallpaperTag.findFirst({
         where: { tagId, wallpaper: { status: WallpaperStatus.published, collectionOnly: false } },
         skip: Math.floor(Math.random() * count),
-        include: { wallpaper: { select: { coverUrl: true } } },
+        select: { wallpaper: { select: { coverUrl: true } } },
       });
       const coverUrl = item?.wallpaper?.coverUrl ? publicCoverUrl(item.wallpaper.coverUrl) : FALLBACK_COVER_URL;
       this.tagCoverCache.set(tagId, { coverUrl, expiresAt: now + this.TAG_COVER_TTL_MS });
@@ -804,6 +794,21 @@ function compareShortLinks(left: PublicShortLink, right: PublicShortLink) {
   }
   return 0;
 }
+
+const wallpaperCardSelect = {
+  id: true,
+  title: true,
+  type: true,
+  orientation: true,
+  coverUrl: true,
+  viewCount: true,
+  downloadCount: true,
+  createdAt: true,
+  tags: {
+    select: { tag: { select: { name: true } } },
+    orderBy: [{ sortOrder: "asc" }, { tagId: "asc" }],
+  },
+} satisfies Prisma.WallpaperSelect;
 
 function wallpaperCard(item: {
   id: string;

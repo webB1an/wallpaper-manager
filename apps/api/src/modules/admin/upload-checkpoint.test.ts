@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
+import { BaiduUploadUnconfirmedError } from "../storage/baidu-storage.service";
+import { BaiduAuthorizationError } from "../storage/baidu-cli";
 import { StorageCoordinatorService } from "../storage/storage-coordinator.service";
 import { AdminService } from "./admin.service";
 import { DriveCheckpoint, uploadResumeState } from "./upload-checkpoint";
 
-function driveHarness() {
+function driveHarness(blocked?: "upload" | "share") {
   const calls = { upload: 0, share: 0, link: 0, short: 0, inspect: 0 };
   let failShare = true;
   let linked: any;
@@ -20,12 +22,12 @@ function driveHarness() {
     leases: { run: async (_key: string, work: any) => work({ assert: async () => undefined }) },
     prisma: { $transaction: async (run: any) => run(tx) },
     accounts: { getAccountForProvider: async (provider: string) => provider === "baidu" ? { id: "account" } : null },
-    baidu: { uploadPath: () => "/apps/bdpan/fixture.mp4", upload: async () => { calls.upload++; return "/apps/bdpan/fixture.mp4"; },
-      share: async () => { calls.share++; if (failShare) throw new Error("share failed"); return { url: "https://example.com/share" }; },
+    baidu: { uploadPath: () => "/apps/bdpan/fixture.mp4", upload: async () => { calls.upload++; if (blocked === "upload") throw new BaiduAuthorizationError("auth required"); return "/apps/bdpan/fixture.mp4"; },
+      share: async () => { calls.share++; if (blocked === "share") throw new BaiduAuthorizationError("auth required"); if (failShare) throw new Error("share failed"); return { url: "https://example.com/share" }; },
       list: async () => { calls.inspect++; return { items: [] }; },
     },
   }) as StorageCoordinatorService;
-  return { service, calls, shareSucceeds: () => { failShare = false; } };
+  return { service, calls, shareSucceeds: () => { blocked = undefined; failShare = false; } };
 }
 
 test("share failure preserves uploaded path; retry only shares and records links once", async () => {
@@ -119,4 +121,46 @@ test("batch receipts and ambiguous external stages prevent repeated publishing",
   assert.equal(uploadResumeState({ uploadCheckpoints: { w: item }, uploadGroups: { w: { status: "done" } } }).resumable, true);
   assert.equal(uploadResumeState({ uploadCheckpoints: { w: item }, uploadGroups: { w: { status: "inflight" } } }).resumable, false);
   assert.equal(uploadResumeState({ uploadCheckpoints: { w: { ...item, stage: "resource_inflight" } } }).resumable, false);
+});
+
+test("明确需要百度授权的操作可在授权后继续，分享失败不会重复上传", async () => {
+  for (const blocked of ["upload", "share"] as const) {
+    const h = driveHarness(blocked);
+    const drives: Partial<Record<"baidu" | "quark", DriveCheckpoint>> = {};
+    const phases: string[] = [];
+    const resume = () => h.service.syncWallpaperResumable("w", "fixture.mp4", "fixture", "live", [], undefined, drives,
+      async () => { phases.push(drives.baidu!.phase); }, ["baidu"]);
+    await assert.rejects(resume(), /auth required/);
+    assert.equal(phases.at(-1), blocked === "upload" ? "pending" : "uploaded");
+    h.shareSucceeds();
+    await resume();
+    assert.equal(drives.baidu?.phase, "shared");
+    assert.deepEqual(h.calls, { upload: blocked === "upload" ? 2 : 1, share: blocked === "share" ? 2 : 1, link: 1, short: 1, inspect: 0 });
+  }
+});
+
+test("先前结果未知的分享不因本次授权异常被重置", async () => {
+  const h = driveHarness("share");
+  const drives = { baidu: { accountId: "account", phase: "sharing", remotePath: "/apps/bdpan/fixture.mp4" } } as const;
+  await assert.rejects(h.service.syncWallpaperResumable("w", "fixture.mp4", "fixture", "live", [], undefined, drives, async () => undefined), /auth required/);
+  assert.equal(drives.baidu.phase, "sharing");
+  await assert.rejects(h.service.syncWallpaperResumable("w", "fixture.mp4", "fixture", "live", [], undefined, drives, async () => undefined, ["baidu"]), /上次分享结果未知/);
+  assert.equal(h.calls.share, 1);
+});
+
+test("百度另存结果异常时，重试不得按同名旧文件认领上传", async () => {
+  const h = driveHarness();
+  const drives: Partial<Record<"baidu" | "quark", DriveCheckpoint>> = {};
+  const phases: object[] = [];
+  Object.assign(h.service, { baidu: {
+    uploadPath: () => "/apps/bdpan/fixture.mp4",
+    upload: async () => { throw new BaiduUploadUnconfirmedError("实际路径未知"); },
+    list: async () => { throw new Error("不得按原路径检查旧文件"); },
+  } });
+  const resume = () => h.service.syncWallpaperResumable("w", __filename, "fixture", "live", [], undefined, drives,
+    async () => { phases.push({ ...drives.baidu }); }, ["baidu"]);
+  await assert.rejects(resume(), /实际路径未知/);
+  assert.deepEqual(phases.at(-1), { accountId: "account", phase: "uploading" });
+  await assert.rejects(resume(), /未确认百度网盘实际保存路径/);
+  assert.equal(h.calls.link, 0);
 });

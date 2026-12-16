@@ -112,6 +112,11 @@ const ALLOWED_UPLOAD_MIME_TYPES = new Set([
   "video/webm",
 ]);
 const DEFAULT_UPLOAD_MAX_FILE_MB = 300;
+// -threads 放在 -i 前限制解码，输出编码需在 -i 后另设。
+const FFMPEG_INPUT_ARGS = [
+  "-y", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error",
+  "-filter_threads", "1", "-threads", "1",
+];
 
 const loginAttempts = new Map<string, { count: number; lockedUntil?: number; lastFailedAt: number }>();
 const MAX_LOGIN_ATTEMPTS = 5;
@@ -121,6 +126,7 @@ const LOGIN_LOCK_MS = 10 * 60_000;
 @Injectable()
 export class AdminService implements OnModuleInit {
   private readonly logger = new Logger(AdminService.name);
+  private static coverQueue: Promise<void> = Promise.resolve();
   private autoDownloadRunning = false;
   private autoResumePending = false;
   private autoDownloadStartedAt = 0;
@@ -1900,12 +1906,12 @@ export class AdminService implements OnModuleInit {
     return this.storageAccounts.deleteAccount(id);
   }
 
-  startStorageAuth(id: string) {
-    return this.storageAccountAction(id, "start-auth");
+  startStorageAuth(id: string, confirmed = false) {
+    return this.storageAccountAction(id, { action: "start-auth", confirmed });
   }
 
   finishStorageAuth(id: string, code: string) {
-    return this.storageAccountAction(id, "finish-auth", code);
+    return this.storageAccountAction(id, { action: "finish-auth", code });
   }
 
   probeStorageAccount(id: string) {
@@ -1971,7 +1977,14 @@ export class AdminService implements OnModuleInit {
     }
   }
 
-  private async createCover(filePath: string, mimeType: string, stableName?: string) {
+  private createCover(filePath: string, mimeType: string, stableName?: string) {
+    // 手动上传与自动发帖共用一个队列。错误返回给当前调用方，后续任务仍可继续。
+    const result = AdminService.coverQueue.then(() => this.renderCover(filePath, mimeType, stableName));
+    AdminService.coverQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  private async renderCover(filePath: string, mimeType: string, stableName?: string) {
     const dir = join(process.cwd(), "storage", "public", "covers");
     await mkdir(dir, { recursive: true });
     const fileName = `${stableName || `${Date.now()}-${nanoid(10)}`}.jpg`;
@@ -1998,7 +2011,7 @@ export class AdminService implements OnModuleInit {
       const temporary = `${output}.preview.tmp.mp4`;
       try {
         const result = await runCli(this.config.get<string>("FFMPEG_PATH")?.trim() || "ffmpeg", [
-          "-y", "-i", filePath, "-map", "0:v:0", "-t", "8", "-an", "-vf", "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15",
+          ...FFMPEG_INPUT_ARGS, "-i", filePath, "-map", "0:v:0", "-t", "8", "-an", "-vf", "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15",
           "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-crf", "28", "-maxrate", "800k", "-bufsize", "1600k", "-pix_fmt", "yuv420p", "-movflags", "+faststart", temporary,
         ], { timeoutMs: 30_000 });
         if (result.ok && existsSync(temporary)) await rename(temporary, preview);
@@ -2030,7 +2043,7 @@ export class AdminService implements OnModuleInit {
   private async createVideoCover(filePath: string, output: string): Promise<boolean> {
     const ffmpeg = this.config.get<string>("FFMPEG_PATH")?.trim() || "ffmpeg";
     const result = await runCli(ffmpeg, [
-      "-y",
+      ...FFMPEG_INPUT_ARGS,
       "-ss",
       "00:00:01",
       "-i",
@@ -2039,6 +2052,8 @@ export class AdminService implements OnModuleInit {
       "1",
       "-vf",
       "scale='min(900,iw)':-2",
+      "-threads",
+      "1",
       "-q:v",
       "3",
       output,
@@ -2239,7 +2254,7 @@ export class AdminService implements OnModuleInit {
       const label = "account" in result ? result.account?.label || "" : "";
       return result.ok
         ? ok("bdpan", "百度网盘账号", `默认账号 ${label} 已登录且可用`)
-        : fail("bdpan", "百度网盘账号", `百度网盘不可用：${shortError(result.message)}。请在管理端“网盘账号”中新增或重新授权百度账号`);
+        : fail("bdpan", "百度网盘账号", shortError(result.message));
     } catch (error) {
       const result = await this.baiduStorage.probe().catch((legacyError) => ({ ok: false, message: (legacyError as Error).message }));
       return result.ok
@@ -2344,17 +2359,17 @@ export class AdminService implements OnModuleInit {
     return warn("unpublished_active_short_links", "下架短链", `存在 ${count} 个非上架资源仍有关联活跃短链，公开跳转已拦截，可在资源库筛选后清理链接状态`);
   }
 
-  private async storageAccountAction(id: string, action: "start-auth" | "finish-auth", code?: string) {
+  private async storageAccountAction(id: string, request: { action: "start-auth"; confirmed: boolean } | { action: "finish-auth"; code: string }) {
     const account = await this.prisma.storageAccount.findUnique({ where: { id } });
     if (!account) throw new BadRequestException("网盘账号不存在");
     if (account.provider === StorageProvider.baidu) {
-      return action === "start-auth"
-        ? this.storageAccounts.startBaiduAuth(id)
-        : this.storageAccounts.finishBaiduAuth(id, code || "");
+      return request.action === "start-auth"
+        ? this.storageAccounts.startBaiduAuth(id, request.confirmed)
+        : this.storageAccounts.finishBaiduAuth(id);
     }
-    return action === "start-auth"
+    return request.action === "start-auth"
       ? this.storageAccounts.startQuarkAuth(id)
-      : this.storageAccounts.finishQuarkAuth(id, code || "");
+      : this.storageAccounts.finishQuarkAuth(id, request.code);
   }
 
   private assertLoginAllowed(key: string) {
@@ -2605,7 +2620,7 @@ function readinessAction(item: DiagnosticItem): ReadinessAction {
   if (item.key === "bdpan") {
     return {
       ...base,
-      nextStep: "打开管理端“网盘账号”，新增或选择百度账号，点击授权，打开链接后把授权码粘贴回后台并设为默认账号。",
+      nextStep: item.message.includes("暂时无法检查") ? "请稍后重新探活百度网盘账号。" : "打开管理端“网盘账号”，选择百度账号并点击“授权”。确认安全须知，在网页完成授权，回到后台点击“我已授权，检查登录”，再检查默认账号。",
     };
   }
   if (item.key === "quark_skill") {

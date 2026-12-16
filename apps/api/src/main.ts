@@ -3,6 +3,7 @@ import { ConfigService } from "@nestjs/config";
 import { NestFactory } from "@nestjs/core";
 import { config as loadEnv } from "dotenv";
 import type { Express } from "express";
+import sharp from "sharp";
 import { AppModule } from "./app.module";
 import { enableJsonBigIntSerialization } from "./common/json";
 
@@ -13,6 +14,8 @@ async function bootstrap() {
   }
   if (process.env.NODE_ENV === "production") {
     assertProductionConfig(process.env);
+    sharp.cache(false);
+    sharp.concurrency(1);
   }
 
   const app = await NestFactory.create(AppModule, { cors: false, rawBody: true });

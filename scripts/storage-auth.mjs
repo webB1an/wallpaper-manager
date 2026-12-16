@@ -8,23 +8,15 @@ const env = {
 };
 
 const action = process.argv[2] || "help";
-const rest = process.argv.slice(3);
+const whoami = ["whoami", "--auth-flow", "cli", "--skill-name", "baidu-drive", "--skill-version", "v1.7.8", "--json", "--no-check-update"];
 const bdpan = env.BDPAN_PATH?.trim() || "bdpan";
 const quarkSkillDir = env.QUARK_SKILL_DIR?.trim() || "/www/server/quarkclouddrive-1.0.14";
 const quarkCli = join(quarkSkillDir, "scripts", "quark-drive.cjs");
 
 const commands = {
-  "baidu-url": {
-    description: "Print the Baidu authorization URL.",
-    command: quoteCommand([bdpan, "login", "--accept-disclaimer", "--get-auth-url"]),
-  },
-  "baidu-code": {
-    description: "Finish Baidu authorization with the code copied from the browser.",
-    command: quoteCommand([bdpan, "login", "--accept-disclaimer", "--set-code", "<code>"]),
-  },
   "baidu-whoami": {
     description: "Check whether bdpan is logged in.",
-    command: quoteCommand([bdpan, "whoami"]),
+    command: quoteCommand([bdpan, ...whoami]),
   },
   "quark-login": {
     description: "Start Quark skill login.",
@@ -41,14 +33,14 @@ if (action === "help" || action === "--help" || action === "-h") {
   process.exit(0);
 }
 
-if (action === "baidu-url") {
-  run(bdpan, ["login", "--accept-disclaimer", "--get-auth-url"]);
-} else if (action === "baidu-code") {
-  const code = rest[0];
-  if (!code) fail("Usage: npm run auth:storage -- baidu-code <code>");
-  run(bdpan, ["login", "--accept-disclaimer", "--set-code", code]);
-} else if (action === "baidu-whoami") {
-  run(bdpan, ["whoami"]);
+if (action === "baidu-whoami") {
+  const result = spawnSync(bdpan, whoami, { encoding: "utf8", env, shell: false });
+  let state;
+  try { state = JSON.parse(result.stdout); } catch { fail("无法检查百度网盘登录状态"); }
+  if (result.status !== 0 || typeof state?.authenticated !== "boolean" || typeof state?.has_valid_token !== "boolean") {
+    fail("无法检查百度网盘登录状态");
+  }
+  console.log(state.authenticated && state.has_valid_token ? "服务器级百度网盘已登录" : "服务器级百度网盘未登录");
 } else if (action === "quark-login") {
   ensureQuarkCli();
   run(process.execPath, [quarkCli, "login"], { cwd: quarkSkillDir, env: quarkEnv() });
@@ -67,8 +59,6 @@ function printHelp() {
   console.log("These commands only test server-level CLI availability and do not create managed storage accounts.");
   console.log("");
   console.log("Usage:");
-  console.log("  npm run auth:storage -- baidu-url");
-  console.log("  npm run auth:storage -- baidu-code <code>");
   console.log("  npm run auth:storage -- baidu-whoami");
   console.log("  npm run auth:storage -- quark-login");
   console.log("  npm run auth:storage -- quark-whoami");

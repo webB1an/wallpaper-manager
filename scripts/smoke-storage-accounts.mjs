@@ -80,6 +80,14 @@ try {
 
   if (authStart) {
     for (const account of created) {
+      // 自动化测试不得代替管理员同意授权。
+      if (account.provider === "baidu") {
+        const response = await fetch(`${adminOrigin}/api/admin/storage-accounts/${account.id}/auth/start`, { method: "POST", headers, body: "{}" });
+        const body = await response.json();
+        assert(response.status === 400 && String(body.message).includes("安全须知") && !body.data?.authUrl, "Baidu authorization must require explicit confirmation");
+        authResults.push({ provider: "baidu", requiresConfirmation: true });
+        continue;
+      }
       const result = await request(`/api/admin/storage-accounts/${account.id}/auth/start`, { method: "POST", headers });
       authResults.push(summarizeAuthResult(account.provider, result));
     }

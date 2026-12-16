@@ -151,3 +151,105 @@ test("randomCard：没有可推送壁纸时报 404，不返回空卡片", async 
     return true;
   });
 });
+
+for (const [sort, days] of [["week", 7], ["month", 30]] as const) {
+  test(`list：${sort} 按周期点击、总下载排名，只为当页加载卡片，保留零点击和搜索筛选`, async () => {
+    const candidates = [
+      { id: "a", downloadCount: 10, _count: { clicks: 0 } },
+      { id: "b", downloadCount: 1, _count: { clicks: 3 } },
+      { id: "c", downloadCount: 8, _count: { clicks: 2 } },
+      { id: "d", downloadCount: 6, _count: { clicks: 2 } },
+      { id: "e", downloadCount: 2, _count: { clicks: 0 } },
+    ];
+    const queries: any[] = [];
+    const searches: any[] = [];
+    const svc = makeService({
+      wallpaper: { findMany: async (args: any) => {
+        queries.push(args);
+        if (!args.where.id) return candidates.slice();
+        // 模拟 IN 查询返回顺序与排名不同。
+        return candidates.filter(({ id }) => args.where.id.in.includes(id))
+          .map((item) => ({ ...item, tags: [{ tag: { name: "动漫" } }] }));
+      } },
+      searchLog: { create: async ({ data }: any) => searches.push(data) },
+    });
+    const query = { sort, page: 2, pageSize: 2, type: "static", orientation: "portrait", keyword: " 猫 ", tag: "动漫" };
+    const before = Date.now();
+    const result = await svc.list(query, "openid-a");
+    const since = queries[0].select._count.select.clicks.where.createdAt.gte;
+    const windowMs = days * 86400000;
+    assert.ok(since.getTime() >= before - windowMs && since.getTime() <= Date.now() - windowMs);
+    assert.deepEqual(queries[0].orderBy, { id: "asc" }, "点击和下载均相同的候选保持稳定顺序");
+    assert.deepEqual(Object.keys(queries[0].select).sort(), ["_count", "downloadCount", "id"]);
+    assert.deepEqual(queries[0].where, {
+      status: "published", collectionOnly: false, type: "static", orientation: "portrait",
+      OR: [{ title: { contains: "猫" } }, { tags: { some: { tag: { name: { contains: "猫" } } } } }],
+      tags: { some: { tag: { name: "动漫" } } },
+    });
+    assert.deepEqual(queries[1].where, { ...queries[0].where, id: { in: ["d", "a"] } });
+    assert.deepEqual(queries[1].select.tags.orderBy, [{ sortOrder: "asc" }, { tagId: "asc" }]);
+    assert.deepEqual(result.list.map(({ id }) => id), ["d", "a"]);
+    assert.deepEqual(result.list[0].tags, ["动漫"]);
+    assert.deepEqual([result.total, result.page, result.pageSize], [5, 2, 2]);
+    assert.deepEqual(searches, [{ keyword: "猫", hasResult: true, resultCount: 5, openid: "openid-a" }]);
+    const empty = await svc.list({ ...query, page: 4 });
+    assert.deepEqual(empty, { list: [], total: 5, page: 4, pageSize: 2 });
+    assert.equal(queries.length, 3, "超出末页时不查询卡片");
+  });
+}
+
+test("list：最新和热门仍在数据库分页，卡片只读取展示字段", async () => {
+  const queries: any[] = [];
+  const card = {
+    id: "a", title: "猫", type: "static", orientation: "portrait", coverUrl: "https://example.com/a.jpg",
+    viewCount: 5, downloadCount: 3, createdAt: new Date(),
+  };
+  const svc = makeService({
+    wallpaper: {
+      count: async () => 51,
+      findMany: async (args: any) => {
+        queries.push(args);
+        return [{ ...card, tags: [{ tag: { name: "动漫" } }] }];
+      },
+    },
+  });
+  for (const sort of ["latest", "hot"]) {
+    const result = await svc.list({ sort, page: 2, pageSize: 80 });
+    assert.deepEqual(result, { list: [{ ...card, tags: ["动漫"] }], total: 51, page: 2, pageSize: 50 });
+    const query = queries.at(-1);
+    assert.deepEqual([query.skip, query.take], [50, 50]);
+    assert.deepEqual(Object.keys(query.select).sort(), [...Object.keys(card), "tags"].sort());
+    assert.deepEqual(query.select.tags.select, { tag: { select: { name: true } } });
+  }
+  assert.deepEqual(queries[0].orderBy, [{ sortOrder: "desc" }, { createdAt: "desc" }]);
+  assert.deepEqual(queries[1].orderBy, [{ downloadCount: "desc" }, { viewCount: "desc" }]);
+});
+
+test("facets：数据库按热度取前 16，复用聚合数量选封面，命中缓存时不再查询封面", async () => {
+  const coverQueries: any[] = [];
+  const svc = makeService({
+    wallpaper: { groupBy: async () => [] },
+    $queryRaw: async ({ sql, values }: any) => {
+      assert.deepEqual(values, ["published"]);
+      assert.match(sql, /w\.status = \? AND w\.collectionOnly = FALSE/);
+      assert.match(sql, /GROUP BY wt\.tagId/);
+      assert.match(sql, /ORDER BY SUM\(w\.downloadCount \* 5 \+ w\.viewCount\) DESC, total DESC/);
+      assert.match(sql, /LIMIT 16/);
+      return [{ tagId: "t1", total: 7n }];
+    },
+    tag: { findMany: async () => [{ id: "t1", name: "动漫" }] },
+    wallpaperTag: { findFirst: async (args: any) => {
+      coverQueries.push(args);
+      return { wallpaper: { coverUrl: "https://example.com/a.jpg" } };
+    } },
+  });
+  const cache = (svc as any).tagCoverCache;
+  cache.set("old", { coverUrl: "expired", expiresAt: 0 });
+  const result = await svc.facets();
+  assert.equal(cache.has("old"), false, "不再上榜的过期封面也应清理");
+  assert.deepEqual(result.tags, [{ name: "动漫", count: 7, coverUrl: "https://example.com/a.jpg" }]);
+  assert.deepEqual((await svc.facets()).tags, result.tags);
+  assert.equal(coverQueries.length, 1);
+  assert.deepEqual(coverQueries[0].where, { tagId: "t1", wallpaper: { status: "published", collectionOnly: false } });
+  assert.ok(coverQueries[0].skip >= 0 && coverQueries[0].skip < 7);
+});

@@ -10,6 +10,7 @@ module.exports = {
       kill_timeout: 15000,
       env: {
         NODE_ENV: "production",
+        MALLOC_ARENA_MAX: "2",
         PORT: "4000"
       }
     }

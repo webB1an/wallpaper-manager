@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { lastResult, parseNdjson, runCli } from "../../common/cli";
+import { loginBaiduCli, probeBaiduCli } from "./baidu-cli";
 import { PrismaService } from "../prisma/prisma.service";
 
 export type ManagedStorageAccount = Pick<StorageAccount, "id" | "provider" | "label" | "profileDir" | "configPath">;
@@ -43,7 +44,7 @@ export class StorageAccountService {
     if (!label) throw new BadRequestException("账号名称不能为空");
     const id = `sa_${nanoid(12)}`;
     const profileDir = resolve(this.root(), input.provider, id);
-    await mkdir(profileDir, { recursive: true });
+    await mkdir(profileDir, { recursive: true, mode: 0o700 });
     const accountCount = await this.prisma.storageAccount.count({ where: { provider: input.provider, isActive: true } });
     const shouldBeDefault = Boolean(input.isDefault) || accountCount === 0;
     if (shouldBeDefault) {
@@ -114,27 +115,31 @@ export class StorageAccountService {
     return account;
   }
 
-  async startBaiduAuth(id: string) {
-    const account = await this.requireAccount(id, StorageProvider.baidu);
-    await this.ensureProfile(account);
-    const result = await runCli(this.bdpan(), [...baiduArgs(account), "login", "--accept-disclaimer", "--get-auth-url"], { timeoutMs: 30_000 });
-    const output = `${result.stdout}\n${result.stderr}`.trim();
-    const authUrl = extractUrl(output);
-    if (!authUrl) throw new BadRequestException(output || "百度授权链接生成失败");
-    return { authUrl, message: "打开授权链接，授权后把页面显示的授权码或完整回调 URL 粘贴回后台。" };
+  private readonly pendingLogins = new Set<string>();
+
+  async startBaiduAuth(id: string, confirmed: boolean) {
+    if (confirmed !== true) throw new BadRequestException("请先阅读百度网盘授权安全须知并确认");
+    return this.baiduLogin(id, "start");
   }
 
-  async finishBaiduAuth(id: string, code: string) {
-    const account = await this.requireAccount(id, StorageProvider.baidu);
-    const authCode = normalizeAuthCode(code);
-    if (!authCode) throw new BadRequestException("授权码不能为空");
-    await this.ensureProfile(account);
-    const result = await runCli(this.bdpan(), [...baiduArgs(account), "login", "--accept-disclaimer", "--set-code-stdin"], {
-      stdin: authCode,
-      timeoutMs: 60_000,
-    });
-    if (!result.ok) throw new BadRequestException(shortOutput(result.stderr || result.stdout || "百度授权失败"));
-    return this.probeAccount(id);
+  async finishBaiduAuth(id: string) {
+    return this.baiduLogin(id, "finish");
+  }
+
+  private async baiduLogin(id: string, phase: "start" | "finish") {
+    if (this.pendingLogins.has(id)) throw new BadRequestException("该账号正在检查授权，请稍后再试");
+    this.pendingLogins.add(id);
+    try {
+      const account = await this.requireAccount(id, StorageProvider.baidu);
+      await this.ensureProfile(account);
+      const login = await loginBaiduCli(this.bdpan(), account, phase);
+      if (!login.authenticated) return { flow: login.flow, authUrl: login.authUrl };
+      const checked = await this.probeAccount(id);
+      if (!checked.lastProbeOk) throw new BadRequestException(checked.lastProbeMessage || "百度网盘登录检查未通过");
+      return checked;
+    } finally {
+      this.pendingLogins.delete(id);
+    }
   }
 
   async startQuarkAuth(id: string) {
@@ -203,14 +208,8 @@ export class StorageAccountService {
     });
   }
 
-  private async probeBaidu(account: ManagedStorageAccount) {
-    const result = await runCli(this.bdpan(), [...baiduArgs(account), "whoami"], { timeoutMs: 15_000 });
-    const output = `${result.stdout}\n${result.stderr}`.trim();
-    return {
-      ok: result.ok && output.includes("已登录"),
-      message: output || "bdpan 未登录",
-      accountName: result.ok ? parseBaiduName(output) : undefined,
-    };
+  private probeBaidu(account: ManagedStorageAccount) {
+    return probeBaiduCli(this.bdpan(), account);
   }
 
   private async probeQuark(account: ManagedStorageAccount) {
@@ -232,7 +231,7 @@ export class StorageAccountService {
   }
 
   private async ensureProfile(account: ManagedStorageAccount) {
-    await mkdir(account.profileDir, { recursive: true });
+    await mkdir(account.profileDir, { recursive: true, mode: 0o700 });
     if (account.provider === StorageProvider.quark) {
       await mkdir(join(account.profileDir, ".config"), { recursive: true });
     }
@@ -269,10 +268,6 @@ export class StorageAccountService {
   }
 }
 
-export function baiduArgs(account?: ManagedStorageAccount) {
-  return account?.configPath ? ["--config-path", account.configPath] : [];
-}
-
 export function quarkAccountEnv(account?: ManagedStorageAccount): NodeJS.ProcessEnv {
   if (!account) {
     return { CODEX_ENV: "1", AI_AGENT: "codex" };
@@ -288,11 +283,6 @@ export function quarkAccountEnv(account?: ManagedStorageAccount): NodeJS.Process
 
 function extractUrl(value: string) {
   return value.match(/https?:\/\/[^\s"'<>]+/i)?.[0];
-}
-
-function parseBaiduName(output: string) {
-  const line = output.split(/\r?\n/).map((item) => item.trim()).find((item) => item && !item.includes("已登录"));
-  return line || undefined;
 }
 
 export function normalizeAuthCode(value: string | undefined) {

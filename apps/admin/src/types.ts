@@ -104,7 +104,7 @@ export type StorageAccount = {
   accountName?: string;
   isDefault: boolean;
   isActive: boolean;
-  lastProbeOk?: boolean;
+  lastProbeOk?: boolean | null;
   lastProbeMessage?: string;
   lastProbeAt?: string;
   createdAt: string;

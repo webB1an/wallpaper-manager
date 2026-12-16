@@ -8,6 +8,7 @@ import { runCli } from "../../common/cli";
 import { buildWallpaperRemoteDir } from "../../common/wallpaper-path";
 import { PrismaService } from "../prisma/prisma.service";
 import { TasksService } from "../tasks/tasks.service";
+import { BaiduAuthorizationError } from "./baidu-cli";
 import { BaiduStorageService, baiduApiPath } from "./baidu-storage.service";
 import { QuarkStorageService } from "./quark-storage.service";
 import { ManagedStorageAccount, StorageAccountService } from "./storage-account.service";
@@ -87,7 +88,7 @@ export class AssetFetchService implements OnModuleInit {
     });
     const recentFailure = failedTasks.find((task) => taskWallpaperId(task.payload) === wallpaperId);
     if (recentFailure) {
-      return { ready: false, fetching: false, message: recentFailure.error || "网盘回源失败，请稍后再试" };
+      return { ready: false, fetching: false, message: "网盘回源失败，请稍后再试" };
     }
 
     const links = [...wallpaper.storageLinks].sort((a, b) => (a.provider === StorageProvider.baidu ? -1 : 1) - (b.provider === StorageProvider.baidu ? -1 : 1));
@@ -123,14 +124,18 @@ export class AssetFetchService implements OnModuleInit {
     let localPath = "";
     const links = [...wallpaper.storageLinks].sort((a, b) => (a.provider === StorageProvider.baidu ? -1 : 1) - (b.provider === StorageProvider.baidu ? -1 : 1));
 
+    const unauthorized = new Set<string>();
     for (const link of links) {
+      let account: ManagedStorageAccount | undefined;
       try {
-        const account = await this.resolveAccount(link);
+        account = await this.resolveAccount(link);
+        if (link.provider === StorageProvider.baidu && account && unauthorized.has(account.id)) continue;
         localPath = link.provider === StorageProvider.quark
           ? await this.fetchFromQuark(link, wallpaper, account)
           : await this.fetchFromBaidu(link, tmpDir, account, wallpaper);
         if (localPath) break;
       } catch (error) {
+        if (error instanceof BaiduAuthorizationError && account) unauthorized.add(account.id);
         errors.push(`${link.provider}: ${(error as Error).message}`);
       }
     }
@@ -177,37 +182,33 @@ export class AssetFetchService implements OnModuleInit {
   private async fetchFromBaidu(link: StorageLink, tmpDir: string, account: ManagedStorageAccount | undefined, wallpaper: Wallpaper): Promise<string> {
     const dir = join(tmpDir, "baidu");
     const steps: string[] = [];
-    const cliOutputs: string[] = [];
     const downloadedPaths: string[] = [];
 
     if (link.remotePath) {
       // 本账号自己上传的文件：直接用网盘路径下载，避免走分享链接触发“自己的分享链接” errno=13045，导致本地目录为空。
       try {
         const result = await this.baidu.downloadByPath(link.remotePath, dir, account);
-        cliOutputs.push(result.stdout);
         downloadedPaths.push(result.localPath);
         steps.push(`按路径下载 ${link.remotePath}`);
       } catch (error) {
-        steps.push(`按路径下载失败：${(error as Error).message}`);
+        steps.push(`按路径下载失败：${baiduFailureMessage(error)}`);
         // 网盘路径异常时退回分享链接方式，避免单一路径导致整条回源失败。
         try {
           const result = await this.downloadFromShare(link, dir, account);
-          cliOutputs.push(result.stdout);
           downloadedPaths.push(result.localPath);
           steps.push("退回分享链接");
         } catch (shareError) {
-          steps.push(`分享链接失败：${(shareError as Error).message}`);
+          steps.push(`分享链接失败：${baiduFailureMessage(shareError)}`);
         }
       }
     } else {
       // 第三方分享链接：先转存到固定网盘目录（相对 /apps/bdpan），再下载到本地。
       try {
         const result = await this.downloadFromShare(link, dir, account);
-        cliOutputs.push(result.stdout);
         downloadedPaths.push(result.localPath);
         steps.push("分享链接下载");
       } catch (error) {
-        steps.push(`分享链接失败：${(error as Error).message}`);
+        steps.push(`分享链接失败：${baiduFailureMessage(error)}`);
       }
     }
 
@@ -215,13 +216,13 @@ export class AssetFetchService implements OnModuleInit {
     let searchDiag = "";
     if (!localPath) {
       // 分享下载为空目录，大概率是同账号分享（errno=13045）。按壁纸文件名在网盘搜到实际路径，再按路径下载。
-      const resolved = await this.resolveBaiduBySearch(dir, account, wallpaper).catch((error) => ({ ok: false, detail: `搜索异常：${(error as Error).message}`, localPath: "" }));
+      const resolved = await this.resolveBaiduBySearch(dir, account, wallpaper).catch((error) => ({ ok: false, detail: `搜索异常：${baiduFailureMessage(error)}`, localPath: "" }));
       searchDiag = resolved.detail;
       if (resolved.ok) localPath = resolved.localPath || (await this.pickDownloadMedia([...downloadedPaths, resolved.localPath], dir));
     }
     if (!localPath) {
       // search 不可用时，按上传规则重建路径（并在所在目录 ls）快速定位。
-      const lsResolved = await this.resolveBaiduByPath(dir, account, wallpaper).catch((error) => ({ ok: false, detail: `路径重建异常：${(error as Error).message}`, localPath: "" }));
+      const lsResolved = await this.resolveBaiduByPath(dir, account, wallpaper).catch((error) => ({ ok: false, detail: `路径重建异常：${baiduFailureMessage(error)}`, localPath: "" }));
       searchDiag = searchDiag ? `${searchDiag}；${lsResolved.detail}` : lsResolved.detail;
       if (lsResolved.ok) localPath = lsResolved.localPath || (await this.pickDownloadMedia([...downloadedPaths, lsResolved.localPath], dir));
     }
@@ -232,18 +233,16 @@ export class AssetFetchService implements OnModuleInit {
     if (!localPath) {
       // 诊断：把目录里实际下到的内容写进错误，方便在任务队列里定位（比如分享的是压缩包）
       const found = await listFiles(dir, 5);
-      const cli = cliOutputs.join("\n").slice(0, 1000);
       throw new Error(
         `百度网盘下载完成但未找到媒体文件${found.length ? `（下载内容：${found.join("、")}）` : "（下载目录为空）"}` +
         `；回源步骤：${steps.join("；") || "无"}` +
-        (searchDiag ? `；搜索：${searchDiag}` : "") +
-        (cli ? `；bdpan输出：${cli}` : ""),
+        (searchDiag ? `；搜索：${searchDiag}` : ""),
       );
     }
     return localPath;
   }
 
-  private async downloadFromShare(link: StorageLink, dir: string, account?: ManagedStorageAccount): Promise<{ stdout: string; localPath: string }> {
+  private async downloadFromShare(link: StorageLink, dir: string, account?: ManagedStorageAccount): Promise<{ localPath: string }> {
     const transferDir = this.config.get<string>("BAIDU_FETCH_TRANSFER_DIR")?.trim() || "wallpaper-fetch-tmp";
     return this.baidu.downloadShare(link.url, dir, link.passcode || undefined, account, transferDir);
   }
@@ -273,15 +272,13 @@ export class AssetFetchService implements OnModuleInit {
     const keyword = baiduSearchKeyword(wallpaper);
     if (!keyword) return { ok: false, detail: "无搜索关键字", localPath: "" };
     let matches: Array<{ path: string; name: string; size: number; isDir: boolean }> = [];
-    let raw = "";
     try {
       const result = await this.baidu.search(keyword, account);
       matches = result.items;
-      raw = result.raw;
     } catch (error) {
-      return { ok: false, detail: `search拨打异常：${(error as Error).message}`, localPath: "" };
+      return { ok: false, detail: `百度搜索异常：${baiduFailureMessage(error)}`, localPath: "" };
     }
-    if (!matches.length) return { ok: false, detail: `search("${keyword}") 无匹配${raw ? `（原始输出：${raw.slice(0, 300)}）` : ""}`, localPath: "" };
+    if (!matches.length) return { ok: false, detail: `search("${keyword}") 无匹配`, localPath: "" };
     const preferVideo = wallpaper.type === "live";
     const preferredExts = preferVideo ? VIDEO_EXTENSIONS : MEDIA_EXTENSIONS.filter((ext) => !VIDEO_EXTENSIONS.includes(ext));
     const pool = matches.filter((item) => !item.isDir && preferredExts.includes(extname(item.name).toLowerCase()));
@@ -298,17 +295,12 @@ export class AssetFetchService implements OnModuleInit {
       const remotePath = baiduApiPath(candidate.path);
       if (!remotePath) continue;
       tried.push(`${candidate.name}(${remotePath})`);
-      const variants = [remotePath];
-      // bdpan download 提示“路径应为相对路径”，对授权目录下的文件同时尝试相对形式。
-      if (remotePath.startsWith("/apps/bdpan/")) variants.push(remotePath.slice("/apps/bdpan/".length));
-      for (const variant of variants) {
-        try {
-          const result = await this.baidu.downloadByPath(variant, dir, account);
-          this.logger.log(`百度回源：搜索命中 ${candidate.name} -> ${variant}`);
-          return { ok: true, detail: `按路径下载 ${variant}`, localPath: result.localPath };
-        } catch (error) {
-          errors.push(`${variant}：${(error as Error).message}`);
-        }
+      try {
+        const result = await this.baidu.downloadByPath(remotePath, dir, account);
+        this.logger.log(`百度回源：搜索命中 ${candidate.name} -> ${remotePath}`);
+        return { ok: true, detail: `按路径下载 ${remotePath}`, localPath: result.localPath };
+      } catch (error) {
+        errors.push(`${remotePath}：${baiduFailureMessage(error)}`);
       }
     }
     return { ok: false, detail: `候选：${tried.join("；")}；错误：${errors.join(" | ")}`, localPath: "" };
@@ -322,6 +314,7 @@ export class AssetFetchService implements OnModuleInit {
       const result = await this.baidu.downloadByPath(reconstructed, dir, account);
       return { ok: true, detail: `重建路径下载 ${reconstructed}`, localPath: result.localPath };
     } catch (error) {
+      if (error instanceof BaiduAuthorizationError) throw error;
       // 2) 重建失败则列出该文件所在目录，按文件名找一个最接近的。
       const parent = reconstructed.slice(0, reconstructed.lastIndexOf("/"));
       const token = baiduSearchKeyword(wallpaper);
@@ -329,7 +322,7 @@ export class AssetFetchService implements OnModuleInit {
       try {
         items = (await this.baidu.list(parent, account)).items;
       } catch (listError) {
-        return { ok: false, detail: `重建路径下载失败：${(error as Error).message}；ls(${parent}) 失败：${(listError as Error).message}`, localPath: "" };
+        return { ok: false, detail: `重建路径下载失败：${baiduFailureMessage(error)}；ls(${parent}) 失败：${baiduFailureMessage(listError)}`, localPath: "" };
       }
       const preferVideo = wallpaper.type === "live";
       const preferredExts = preferVideo ? VIDEO_EXTENSIONS : MEDIA_EXTENSIONS.filter((ext) => !VIDEO_EXTENSIONS.includes(ext));
@@ -339,7 +332,7 @@ export class AssetFetchService implements OnModuleInit {
       const best = pool.length ? pool.sort((a, b) => b.size - a.size)[0] : null;
       if (!best) {
         const listed = items.slice(0, 5).map((m) => `${m.name}${m.isDir ? "/" : ""}`).join(" | ");
-        return { ok: false, detail: `重建路径下载失败：${(error as Error).message}；目录 ${parent} 无匹配文件${listed ? `（内容：${listed}）` : ""}`, localPath: "" };
+        return { ok: false, detail: `重建路径下载失败：${baiduFailureMessage(error)}；目录 ${parent} 无匹配文件${listed ? `（内容：${listed}）` : ""}`, localPath: "" };
       }
       const remotePath = baiduApiPath(best.path);
       this.logger.log(`百度回源：目录匹配 ${best.name} -> ${remotePath}`);
@@ -347,13 +340,14 @@ export class AssetFetchService implements OnModuleInit {
         const result = await this.baidu.downloadByPath(remotePath, dir, account);
         return { ok: true, detail: `目录匹配下载 ${remotePath}`, localPath: result.localPath };
       } catch (downloadError) {
-        return { ok: false, detail: `downloadByPath("${remotePath}") 失败：${(downloadError as Error).message}`, localPath: "" };
+        return { ok: false, detail: `downloadByPath("${remotePath}") 失败：${baiduFailureMessage(downloadError)}`, localPath: "" };
       }
     }
   }
 
   private async resolveAccount(link: StorageLink): Promise<ManagedStorageAccount | undefined> {
     const account = await this.accounts.getAccountForProvider(link.provider, link.storageAccountId || undefined);
+    if (!account && link.provider === StorageProvider.baidu) throw new BaiduAuthorizationError("未配置可用的百度网盘账号");
     return account ?? undefined;
   }
 
@@ -587,4 +581,10 @@ function mimeTypeOf(ext: string) {
     ".m4v": "video/x-m4v",
   };
   return map[ext] || "application/octet-stream";
+}
+
+// 只有文件定位失败才尝试其他路径。授权失效时直接改试下一个账号或网盘。
+function baiduFailureMessage(error: unknown) {
+  if (error instanceof BaiduAuthorizationError) throw error;
+  return error instanceof Error ? error.message : "百度网盘请求失败";
 }

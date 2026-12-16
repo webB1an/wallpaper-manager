@@ -333,7 +333,13 @@ requireContains("apps/api/src/modules/admin/admin.service.ts", "requiredWallpape
 requireContains("apps/api/src/modules/admin/admin.service.ts", "请先选择资源");
 requireContains("apps/api/src/modules/storage/storage-account.service.ts", "isActive: false, isDefault: false");
 requireContains("apps/api/src/modules/storage/storage-account.service.ts", "where: { isActive: true }");
-requireContains("apps/api/src/modules/storage/storage-account.service.ts", "--config-path");
+requireContains("apps/api/src/modules/storage/baidu-cli.ts", "--config-path");
+requireContains("apps/api/src/modules/storage/baidu-cli.ts", "--auth-flow");
+requireContains("apps/api/src/modules/storage/baidu-cli.ts", "--auth-confirmed");
+requireContains("apps/api/src/modules/storage/baidu-cli.ts", "has_valid_token");
+requireContains("apps/api/src/modules/storage/baidu-cli.ts", "authorization_required");
+requireContains("apps/api/src/modules/storage/storage-account.service.ts", "confirmed !== true");
+requireSrcContains("我已授权，检查登录");
 requireContains("apps/api/src/modules/storage/storage-account.service.ts", "XDG_CONFIG_HOME");
 requireContains("apps/api/prisma/schema.prisma", "model StorageAccount");
 requireContains("apps/api/prisma/schema.prisma", "storageAccountId");
@@ -526,8 +532,10 @@ requireContains("scripts/launch-readiness.mjs", "normalizeActions");
 requireContains("scripts/launch-readiness.mjs", "ADMIN_PASSWORD");
 requireContains("apps/miniprogram/pages/category/category.ts", "openList");
 requireContains("apps/miniprogram/pages/category/category.ts", "wx.navigateTo");
-requireContains("scripts/storage-auth.mjs", "baidu-url");
-requireContains("scripts/storage-auth.mjs", "baidu-code");
+requireContains("scripts/storage-auth.mjs", "baidu-whoami");
+for (const path of ["scripts/storage-auth.mjs", "apps/api/src/modules/storage/baidu-cli.ts", "apps/api/src/modules/storage/storage-account.service.ts"]) {
+  if (/--(?:get-auth-url|set-code|accept-disclaimer)/.test(readText(path))) fail(`${path} still uses retired Baidu authorization flags`);
+}
 requireContains("scripts/storage-auth.mjs", "quark-login");
 requireContains("scripts/storage-auth.mjs", "CLI diagnostic helper");
 requireContains("scripts/storage-auth.mjs", "do not create managed storage accounts");

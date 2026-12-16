@@ -93,7 +93,7 @@ function toAction(item) {
   if (item.key === "bdpan") {
     return {
       ...base,
-      nextStep: "打开管理端“网盘账号”，新增或选择百度账号，点击授权，打开链接后把授权码粘贴回后台并设为默认账号。",
+      nextStep: item.message.includes("暂时无法检查") ? "请稍后重新探活百度网盘账号。" : "打开管理端“网盘账号”，选择百度账号并点击“授权”。确认安全须知，在网页完成授权，回到后台点击“我已授权，检查登录”，再检查默认账号。",
     };
   }
   if (item.key === "quark_skill") {

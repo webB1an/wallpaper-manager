@@ -17,7 +17,8 @@ mkdir -p storage/public/originals storage/public/covers storage/public/legacy-co
 
 # The GitHub runner already validates and builds all workspaces before rsync.
 # On the small production host we only install runtime dependencies for the API.
-DEPS_MARKER=".deploy-api-deps.sha"
+# GitHub Actions 的 rsync --delete 会清理根目录内的旧标记，.runs 在同步时保留。
+DEPS_MARKER=".runs/deploy-api-deps.sha"
 DEPS_HASH="$(sha256sum package-lock.json package.json apps/api/package.json packages/shared/package.json 2>/dev/null | sha256sum | awk '{print $1}')"
 
 runtime_deps_available() {
@@ -35,11 +36,9 @@ NODE
 
 if [ -n "$DEPS_HASH" ] && [ -f "$DEPS_MARKER" ] && [ "$(cat "$DEPS_MARKER")" = "$DEPS_HASH" ] && runtime_deps_available; then
   echo "Runtime dependencies unchanged; skipping npm ci."
-elif [ -n "$DEPS_HASH" ] && [ ! -f "$DEPS_MARKER" ] && runtime_deps_available; then
-  echo "Runtime dependencies already present; recording dependency fingerprint."
-  printf '%s\n' "$DEPS_HASH" > "$DEPS_MARKER"
 else
-  npm ci --omit=dev --workspace apps/api --include-workspace-root=false --no-audit --no-fund
+  npm ci --omit=dev --workspace apps/api --include-workspace-root=false --prefer-offline --maxsockets=4 --no-audit --no-fund
+  runtime_deps_available
   printf '%s\n' "$DEPS_HASH" > "$DEPS_MARKER"
 fi
 npm run prisma:generate
@@ -57,6 +56,17 @@ for NGINX_CONF in \
   /etc/nginx/conf.d/wall-admin.wdbzk.com.conf \
   /www/server/nginx/conf/nginx.conf; do
   if [ -f "$NGINX_CONF" ]; then
+    # 已经符合限制时跳过写入、备份和重载，避免每次部署都堆积相同副本。
+    if awk '
+      { sub(/#.*/, "") }
+      /client_max_body_size[[:space:]]/ {
+        found = 1
+        if ($0 !~ /^[[:space:]]*client_max_body_size[[:space:]]+1024m[[:space:]]*;[[:space:]]*$/) changed = 1
+      }
+      END { exit !(found && !changed) }
+    ' "$NGINX_CONF"; then
+      continue
+    fi
     BACKUP="${NGINX_CONF}.bak.$(date +%Y%m%d%H%M%S)"
     if cp "$NGINX_CONF" "$BACKUP" 2>/dev/null; then
       if grep -q "client_max_body_size" "$NGINX_CONF" 2>/dev/null; then

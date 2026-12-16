@@ -3,8 +3,10 @@ import { ConfigService } from "@nestjs/config";
 import { statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { runCli } from "../../common/cli";
-import { baiduArgs, ManagedStorageAccount } from "./storage-account.service";
+import { BaiduAuthorizationError, probeBaiduCli, runBaiduCommand } from "./baidu-cli";
+import type { ManagedStorageAccount } from "./storage-account.service";
+
+export class BaiduUploadUnconfirmedError extends Error {}
 
 export interface BaiduShareResult {
   remotePath: string;
@@ -28,9 +30,15 @@ export class BaiduStorageService {
     const timeoutMs = Math.max(3_600_000, Math.ceil(size / 40_000) * 1500);
     const parentRemote = remotePath.slice(0, Math.max(0, remotePath.lastIndexOf("/")));
     await this.ensureRemoteDir(account, parentRemote);
-    const result = await runCli(this.bdpan(), [...baiduArgs(account), "upload", filePath, remotePath], { timeoutMs });
-    if (!result.ok) throw new Error(result.stderr || result.stdout || "百度网盘上传失败");
-    return remotePath;
+    const { body, data } = await runBaiduCommand(this.bdpan(), account, ["upload", "--", filePath, cliPath(remotePath)], timeoutMs, "百度网盘上传失败");
+    const action = data?.action;
+    const saved = data?.saved_path ?? body?.saved_path;
+    const savedPath = typeof saved === "string" ? baiduApiPath(saved) : "";
+    if (body?.code !== 0 || !["created", "renamed", "unchanged", "overwritten"].includes(String(action))
+      || (action === "renamed" && (!savedPath || savedPath === remotePath))) {
+      throw new BaiduUploadUnconfirmedError("百度网盘上传结果未确认，请在网盘核对文件");
+    }
+    return savedPath || remotePath;
   }
 
   uploadPath(filePath: string, remoteDir?: string) {
@@ -44,63 +52,53 @@ export class BaiduStorageService {
 
   async share(remotePath: string, account?: ManagedStorageAccount): Promise<{ url: string; passcode?: string }> {
     const period = String(this.config.get("BAIDU_SHARE_PERIOD_DAYS") || 0);
-    const result = await runCli(this.bdpan(), [...baiduArgs(account), "share", remotePath, "--period", period, "--json"], { timeoutMs: 120_000 });
-    if (!result.ok) throw new Error(result.stderr || result.stdout || "百度网盘分享失败");
-    try {
-      const body = JSON.parse(result.stdout) as { link?: string; url?: string; pwd?: string; password?: string };
-      const link = body.link || body.url;
-      if (!link) throw new Error("缺少 link 字段");
-      return { url: link, passcode: body.pwd || body.password };
-    } catch {
-      const link = result.stdout.match(/https:\/\/pan\.baidu\.com\/[^\s"']+/i)?.[0];
-      if (link) return { url: link };
-      throw new Error("无法解析百度分享结果");
+    const { body, data } = await runBaiduCommand(this.bdpan(), account, ["share", "--period", period, "--", cliPath(remotePath)], 120_000, "百度网盘分享失败");
+    const link = data?.link ?? data?.short_url ?? body?.link ?? body?.short_url ?? data?.url ?? body?.url;
+    if (typeof link !== "string" || !URL.canParse(link)) throw new Error("无法解析百度分享结果");
+    const url = new URL(link);
+    if (url.protocol !== "https:" || url.hostname !== "pan.baidu.com" || url.username || url.password || url.port
+      || !/^\/(s\/[^/]+|share\/(init|link))\/?$/.test(url.pathname)) {
+      throw new Error("百度网盘未返回有效的文件分享链接");
     }
+    const passcode = data?.pwd ?? data?.password ?? body?.pwd ?? body?.password ?? url.searchParams.get("pwd");
+    return { url: link, passcode: typeof passcode === "string" ? passcode : undefined };
   }
 
   /** 通过分享链接下载文件（或整个分享目录）到本地目录。transferDir 为网盘内转存目录（相对 /apps/bdpan）。 */
-  async downloadShare(url: string, localDir: string, passcode?: string, account?: ManagedStorageAccount, transferDir?: string): Promise<{ stdout: string; localPath: string }> {
+  async downloadShare(url: string, localDir: string, passcode?: string, account?: ManagedStorageAccount, transferDir?: string): Promise<{ localPath: string }> {
     await mkdir(localDir, { recursive: true });
-    const args = [...baiduArgs(account), "download", url, localDir, ...(passcode ? ["-p", passcode] : []), ...(transferDir ? ["-t", transferDir] : []), "--json"];
-    const result = await runCli(this.bdpan(), args, { timeoutMs: 60 * 60_000 });
-    if (!result.ok) throw new Error(result.stderr || result.stdout || "百度网盘下载失败");
-    const outcome = parseBaiduDownloadOutcome(result.stdout);
-    if (!outcome.ok) throw new Error(outcome.error || "百度网盘下载失败");
-    return { stdout: result.stdout, localPath: outcome.localPath };
+    const args = ["download", ...(passcode ? ["-p", passcode] : []), ...(transferDir ? ["-t", transferDir] : []), "--", url, localDir];
+    return this.download(args, account);
   }
 
   /** 直接按网盘路径下载（适用于本账号自己上传的文件）。绕开分享链接，避免“自己的分享链接” errno=13045 导致本地目录为空。 */
-  async downloadByPath(remotePath: string, localDir: string, account?: ManagedStorageAccount): Promise<{ stdout: string; localPath: string }> {
+  async downloadByPath(remotePath: string, localDir: string, account?: ManagedStorageAccount): Promise<{ localPath: string }> {
     await mkdir(localDir, { recursive: true });
     // bdpan download 对单个文件，本地参数必须是完整文件路径（不能是目录），否则报 “is a directory”。
     const target = join(localDir, sanitizeRemoteName(basename(remotePath)) || "download");
-    const args = [...baiduArgs(account), "download", remotePath, target, "--json"];
-    const result = await runCli(this.bdpan(), args, { timeoutMs: 60 * 60_000 });
-    if (!result.ok) throw new Error(result.stderr || result.stdout || "百度网盘下载失败");
-    const outcome = parseBaiduDownloadOutcome(result.stdout);
-    if (!outcome.ok) throw new Error(outcome.error || "百度网盘下载失败");
-    return { stdout: result.stdout, localPath: outcome.localPath || target };
+    return this.download(["download", "--", cliPath(remotePath), target], account, target);
   }
 
-  /** 在网盘里按关键字搜索文件。失败时抛出；成功返回匹配项与原始输出。 */
-  async search(keyword: string, account?: ManagedStorageAccount): Promise<{ items: Array<{ path: string; name: string; size: number; isDir: boolean }>; raw: string }> {
-    if (!keyword) return { items: [], raw: "" };
-    const result = await runCli(this.bdpan(), [...baiduArgs(account), "search", keyword, "--json"], { timeoutMs: 60_000 });
-    if (!result.ok) throw new Error(result.stderr || result.stdout || "百度网盘搜索失败");
-    return { items: parseBaiduSearchItems(result.stdout), raw: result.stdout };
+  private async download(args: string[], account?: ManagedStorageAccount, target = "") {
+    const { body, data, status } = await runBaiduCommand(this.bdpan(), account, args, 60 * 60_000, "百度网盘下载失败");
+    if ((body?.code ?? data?.code) !== 0 && status !== "success") throw new Error("百度网盘下载未确认");
+    const local = body?.local_path ?? body?.localPath ?? data?.local_path ?? data?.localPath ?? data?.filePath;
+    return { localPath: typeof local === "string" && local ? normalizeLocalPath(local) : target };
   }
 
-  /** 列出网盘目录内容（用于遍历定位文件）。失败时抛出；成功返回匹配项与原始输出。 */
-  async list(remotePath: string, account?: ManagedStorageAccount): Promise<{ items: Array<{ path: string; name: string; size: number; isDir: boolean }>; raw: string }> {
-    const result = await runCli(this.bdpan(), [...baiduArgs(account), "ls", remotePath, "--json"], { timeoutMs: 60_000 });
-    if (!result.ok) throw new Error(result.stderr || result.stdout || "百度网盘列出目录失败");
-    return { items: parseBaiduSearchItems(result.stdout), raw: result.stdout };
+  async search(keyword: string, account?: ManagedStorageAccount) {
+    if (!keyword) return { items: [] };
+    const result = await runBaiduCommand(this.bdpan(), account, ["search", "--", keyword], 60_000, "百度网盘搜索失败");
+    return { items: parseBaiduSearchItems(result.stdout) };
   }
 
-  async probe(account?: ManagedStorageAccount): Promise<{ ok: boolean; message: string }> {
-    const result = await runCli(this.bdpan(), [...baiduArgs(account), "whoami"], { timeoutMs: 15_000 });
-    const output = `${result.stdout}\n${result.stderr}`.trim();
-    return { ok: result.ok && output.includes("已登录"), message: output || "bdpan 未登录" };
+  async list(remotePath: string, account?: ManagedStorageAccount) {
+    const result = await runBaiduCommand(this.bdpan(), account, ["ls", "--", cliPath(remotePath)], 60_000, "百度网盘列出目录失败");
+    return { items: parseBaiduSearchItems(result.stdout) };
+  }
+
+  probe(account?: ManagedStorageAccount) {
+    return probeBaiduCli(this.bdpan(), account);
   }
 
   private bdpan(): string {
@@ -109,10 +107,18 @@ export class BaiduStorageService {
 
   private async ensureRemoteDir(account: ManagedStorageAccount | undefined, remoteDir?: string) {
     if (!remoteDir) return;
-    const result = await runCli(this.bdpan(), [...baiduArgs(account), "mkdir", "--path", remoteDir], { timeoutMs: 30_000 }).catch(() => null);
-    // bdpan 可能自动创建父目录；mkdir 命令不存在或目录已存在时都继续上传。
-    void result;
+    try {
+      await runBaiduCommand(this.bdpan(), account, ["mkdir", "--", cliPath(remoteDir)], 30_000, "百度网盘创建目录失败");
+    } catch (error) {
+      // 已存在的目录也可能报错，上传可自行补齐父目录。遇到授权问题立即停止。
+      if (error instanceof BaiduAuthorizationError) throw error;
+    }
   }
+}
+
+// 数据库存 API 绝对路径，bdpan 命令使用相对于应用目录的路径。
+function cliPath(path: string) {
+  return path === "/apps/bdpan" ? "/" : path.replace(/^\/apps\/bdpan\//, "");
 }
 
 function sanitizeRemoteName(name: string): string {
@@ -176,47 +182,11 @@ export function baiduApiPath(value: string): string {
   if (!p) return "";
   if (p === "/apps/bdpan") return p;
   if (p.startsWith("/apps/bdpan/")) return p;
+  if (/^\/?我的应用数据\/bdpan(?:\/|$)/.test(p)) return p.replace(/^\/?我的应用数据\/bdpan/, "/apps/bdpan");
   if (p.startsWith("我的应用数据")) return `/apps/bdpan/${p.replace("我的应用数据", "").replace(/^\//, "")}`;
   // 已经是绝对路径（如 /壁纸分享/...、/apps/...）直接使用，避免误加 /apps/bdpan 前缀。
   if (p.startsWith("/")) return p;
   return `/apps/bdpan/${p.replace(/^\//, "")}`;
-}
-
-/** 解析 bdpan download 的 JSON 输出：判断 code/status 是否成功，并取实际落地路径。 */
-function parseBaiduDownloadOutcome(stdout: string): { ok: boolean; localPath: string; error: string } {
-  const cleaned = (stdout || "").trim();
-  const parseObject = (obj: Record<string, unknown>): { ok: boolean; localPath: string; error: string } => {
-    const data = (obj.data as Record<string, unknown> | undefined) || {};
-    const status = String(obj.status ?? data.status ?? "");
-    const code = Number(obj.code ?? data.code ?? (status === "success" ? 0 : -1));
-    const ok = code === 0;
-    const value = String(obj.local_path || obj.localPath || data.local_path || data.localPath || data.filePath || "");
-    const error = String(obj.error || data.error || obj.msg || data.msg || "");
-    return { ok, localPath: ok && value ? normalizeLocalPath(value) : "", error: ok ? "" : error };
-  };
-  const last = (() => {
-    let found: Record<string, unknown> | null = null;
-    for (const line of cleaned.split(/\r?\n/)) {
-      const text = line.trim();
-      if (!text) continue;
-      try {
-        const parsed = JSON.parse(text);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) found = parsed as Record<string, unknown>;
-      } catch {
-        // 忽略非 JSON 行。
-      }
-    }
-    if (found) return found;
-    try {
-      const parsed = JSON.parse(cleaned);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-    } catch {
-      // 忽略。
-    }
-    return null;
-  })();
-  if (!last) return { ok: false, localPath: "", error: "" };
-  return parseObject(last);
 }
 
 function normalizeLocalPath(p: string): string {

@@ -1,5 +1,5 @@
 import { WallpaperDeleteService } from "./wallpaper-delete.service";
-import { BadRequestException, Body, Controller, Delete, Get, Ip, Param, Patch, Post, Query, UploadedFiles, UseGuards, UseInterceptors } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Delete, Get, Header, Ip, Param, Patch, Post, Query, UploadedFiles, UseGuards, UseInterceptors } from "@nestjs/common";
 import { FilesInterceptor } from "@nestjs/platform-express";
 import { RewardDownloadType, StorageProvider, WallpaperOrientation, WallpaperStatus, WallpaperType } from "@prisma/client";
 import { removeUploadedTempFiles, uploadDiskStorage, uploadFileFilter, uploadMaxBytes } from "../../common/upload";
@@ -410,14 +410,16 @@ export class AdminController {
 
   @UseGuards(AdminAuthGuard)
   @Post("storage-accounts/:id/auth/start")
-  async startStorageAuth(@Param("id") id: string) {
-    return { code: 200, data: await this.admin.startStorageAuth(id) };
+  @Header("Cache-Control", "no-store")
+  async startStorageAuth(@Param("id") id: string, @Body() body?: { confirmed?: boolean }) {
+    return { code: 200, data: await this.admin.startStorageAuth(id, body?.confirmed === true) };
   }
 
   @UseGuards(AdminAuthGuard)
   @Post("storage-accounts/:id/auth/finish")
-  async finishStorageAuth(@Param("id") id: string, @Body() body: { code: string }) {
-    return { code: 200, data: await this.admin.finishStorageAuth(id, body.code || "") };
+  @Header("Cache-Control", "no-store")
+  async finishStorageAuth(@Param("id") id: string, @Body() body?: { code?: string }) {
+    return { code: 200, data: await this.admin.finishStorageAuth(id, typeof body?.code === "string" ? body.code : "") };
   }
 
   @UseGuards(AdminAuthGuard)

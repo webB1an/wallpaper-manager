@@ -3,7 +3,8 @@ import { StorageProvider } from "@prisma/client";
 import { nanoid } from "nanoid";
 import { buildWallpaperRemoteDir } from "../../common/wallpaper-path";
 import { PrismaService } from "../prisma/prisma.service";
-import { BaiduStorageService } from "./baidu-storage.service";
+import { BaiduAuthorizationError } from "./baidu-cli";
+import { BaiduStorageService, BaiduUploadUnconfirmedError } from "./baidu-storage.service";
 import { QuarkStorageService } from "./quark-storage.service";
 import { StorageAccountService } from "./storage-account.service";
 import { basename } from "node:path";
@@ -42,11 +43,23 @@ export class StorageCoordinatorService {
         if (previous && account.id !== previous.accountId) throw new Error("原上传账号已不可用，禁止切换账号重建文件");
         const cp = drives[provider] ||= { accountId: account.id, phase: "pending" };
         await save();
+        // 仅本次被 CLI 明确拦在授权前的操作可退回。超时和以前的未知结果仍须核对。
+        const onBaiduFailure = (before: DriveCheckpoint["phase"]) => async (error: unknown): Promise<never> => {
+          if (error instanceof BaiduAuthorizationError && cp.phase !== before) {
+            cp.phase = before;
+            await save();
+          } else if (error instanceof BaiduUploadUnconfirmedError && cp.phase === "uploading") {
+            // 已另存却没有返回路径时，原路径可能指向同名、同大小的旧文件。
+            delete cp.remotePath;
+            await save();
+          }
+          throw error;
+        };
         if (cp.phase === "uploading") {
           // A lost response is not evidence that upload failed. Inspect, never blindly re-upload.
           const size = (await stat(filePath)).size;
           if (provider === "baidu") {
-            if (!cp.remotePath) throw new Error("缺少已上传路径");
+            if (!cp.remotePath) throw new Error("未确认百度网盘实际保存路径，请先在网盘核对文件");
             const parent = cp.remotePath.slice(0, cp.remotePath.lastIndexOf("/"));
             const list = await this.baidu.list(parent, account);
             const matches = list.items.filter((item) => !item.isDir && item.name === basename(cp.remotePath!) && item.size === size);
@@ -61,7 +74,7 @@ export class StorageCoordinatorService {
           if (provider === "baidu") cp.remotePath = this.baidu.uploadPath(filePath, remoteDir.baiduRelativeDir);
           cp.phase = "uploading";
           await save();
-          if (provider === "baidu") cp.remotePath = await this.baidu.upload(filePath, account, remoteDir.baiduRelativeDir);
+          if (provider === "baidu") cp.remotePath = await this.baidu.upload(filePath, account, remoteDir.baiduRelativeDir).catch(onBaiduFailure("pending"));
           else {
             const uploaded = await this.quark.upload(filePath, account, remoteDir.quarkSegments);
             cp.fids = uploaded.fids;
@@ -72,9 +85,12 @@ export class StorageCoordinatorService {
         }
         if (cp.phase === "sharing" && requiredProviders) throw new Error("上次分享结果未知，请先在原网盘账号核对并恢复分享检查点；未重复创建分享");
         if (cp.phase === "uploaded" || cp.phase === "sharing") {
+          const beforeShare = cp.phase;
           cp.phase = "sharing";
           await save();
-          const share = provider === "baidu" ? await this.baidu.share(cp.remotePath!, account) : await this.quark.share(cp.fids!, title, account);
+          const share = provider === "baidu"
+            ? await this.baidu.share(cp.remotePath!, account).catch(onBaiduFailure(beforeShare))
+            : await this.quark.share(cp.fids!, title, account);
           cp.url = share.url;
           cp.passcode = share.passcode;
           cp.phase = "shared";

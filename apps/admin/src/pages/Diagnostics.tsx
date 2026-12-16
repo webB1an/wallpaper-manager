@@ -59,7 +59,7 @@ export function LaunchFinalSteps({ items, onNavigate }: { items: DiagnosticItem[
     {
       key: "baidu",
       title: "授权百度备用源",
-      description: "新增账号，打开授权链接，回填授权码并设为默认。",
+      description: "选择百度账号，确认安全须知后打开授权链接。授权成功后回到后台检查登录并设为默认。",
       diagnostic: byKey.get("bdpan"),
       icon: <HardDrive size={16} />,
       action: () => onNavigate("storageAccounts"),
